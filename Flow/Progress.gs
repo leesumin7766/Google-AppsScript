@@ -93,7 +93,39 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
         continue;
       }
 
-      const rowIndex = findRowByTestNumber(masterSheet, colMap['시험번호'], testNumber, CONFIG.DATA_START_ROW);
+      let rowIndex = findRowByTestNumber(masterSheet, colMap['시험번호'], testNumber, CONFIG.DATA_START_ROW);
+
+      // 2단계(v1.9): 시험시작 안내 메일(시험번호 O, 행 X)이면 착수 행에 번호를 채우거나 새 행을 만듭니다.
+      //   착수 행과 기업명이 같은 행이 1개 → 그 행의 시험번호 칸에 씀 / 0개 → 새 행 (기업명·년도·시험번호만) / 2개 이상 → 자동 반영 안 함(행없음)
+      const startCompany = isTestStartNotice(subject) ? parseCompanyFromStartSubject(subject, testNumber) : null;
+      let startCandidates = [];
+      if (!rowIndex && startCompany !== null) {
+        const masterVals = writer.getAllValues(masterSheet, headers.length);
+        startCandidates = findStartRowCandidates(masterVals, colMap, startCompany, CONFIG.DATA_START_ROW);
+        const ctx = { msgId: msgId, testNumber: testNumber };
+        if (startCandidates.length === 1) {
+          rowIndex = startCandidates[0].row;
+          writer.setCell(masterSheet, rowIndex, colMap['시험번호'], testNumber,
+                         Object.assign({ colName: '시험번호', reason: '시험시작 안내: 착수 행에 시험번호 채움' }, ctx));
+          Logger.log(`🔎 시험시작 안내: ${rowIndex}행(착수 행)에 ${testNumber} 를 채웠습니다. (메일 ID: ${msgId})`);
+        } else if (startCandidates.length === 0 && startCompany && colMap['기업명'] && colMap['년도']) {
+          // C1 규칙: 수식 열을 뺀 모든 열 기준으로 새 행 위치를 정하고, 쓰기 전에 비었는지 다시 확인
+          const skipCols = getFormulaColumnIndexes(headers);
+          const newRow = findNewRowIndex(masterVals, skipCols, CONFIG.DATA_START_ROW);
+          if (rowHasData(writer.getRowValues(masterSheet, newRow, headers.length), skipCols)) {
+            Logger.log(`⚠️ 시험시작 메일 보류: ${newRow}행이 비어 있지 않습니다. 다음 주기에 다시 확인합니다. (메일 ID: ${msgId})`);
+            continue;
+          }
+          writer.setCell(masterSheet, newRow, colMap['시험번호'], testNumber,
+                         Object.assign({ colName: '시험번호', reason: '시험시작 안내: 새 행' }, ctx));
+          writer.setCell(masterSheet, newRow, colMap['기업명'], startCompany,
+                         Object.assign({ colName: '기업명', reason: '시험시작 안내: 새 행 (제목의 기업명)' }, ctx));
+          writer.setCell(masterSheet, newRow, colMap['년도'], yearFromTestNumber(testNumber),
+                         Object.assign({ colName: '년도', reason: '시험시작 안내: 새 행 (시험번호의 년도)' }, ctx));
+          rowIndex = newRow;
+          Logger.log(`🆕 시험시작 안내: ${newRow}행에 ${testNumber} 새 행을 만들었습니다. (메일 ID: ${msgId})`);
+        }
+      }
 
       // 3. 시트에 등록된 시험번호 행이 없으면 LLM 을 부르지 않고 '행없음' 으로 남깁니다 (1단계 v1.8: 조용히 버리지 않음)
       if (!rowIndex) {
@@ -103,8 +135,12 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
           continue;
         }
         const reason = `행없음: 마스터에 ${testNumber} 행이 없음`;
+        // 2단계(v1.9): 기업명이 맞는 후보 행을 할 일에 표시만 합니다 (자동 반영 안 함)
+        const hintRows = startCompany !== null ? startCandidates
+          : findCompanyCandidates(writer.getAllValues(masterSheet, headers.length), colMap, subject, CONFIG.DATA_START_ROW);
+        const hint = hintRows.length ? ` (후보: ${hintRows.map(c => `${c.row}행 ${c.name}`).join(', ')})` : '';
         // 시험번호 문제는 확인 큐가 아니라 할 일로 (d0c081b 규칙: 확인 큐는 마스터에 적용할 수 있는 변경만)
-        buildTodoRows([{ 내용: `마스터에 행 추가: ${testNumber} — '${subject}' 메일`, 기한: null }], testNumber, msgId, nowText(), todoKeys)
+        buildTodoRows([{ 내용: `마스터에 행 추가: ${testNumber} — '${subject}' 메일${hint}`, 기한: null }], testNumber, msgId, nowText(), todoKeys)
           .forEach(row => writer.appendRow(todoSheet, row, { msgId: msgId, testNumber: testNumber, reason: '할 일 추가: 행없음' }));
         writer.log(logSheet, msgId, date, reason, testNumber, { status: LOG_STATUS.NO_ROW, row: logRow });
         continue;

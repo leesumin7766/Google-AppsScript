@@ -107,10 +107,50 @@ function getLogState(logSheet) {
   return state;
 }
 
-// 다시 처리하지 않을 메시지ID (재시도대기·행없음 은 빠짐)
-function getProcessedMessageIds(logSheet) {
-  const state = getLogState(logSheet);
-  return new Set(Object.keys(state).filter(id => !isRetryableStatus(state[id].status)));
+// 2단계(v1.9): 착수·진행 처리가 같은 상태 객체를 씁니다. 메시지ID 가 이미 처리됐는지 (재시도대기·행없음 은 아님)
+function isAlreadyProcessed(logState, msgId) {
+  const prev = logState[msgId];
+  return !!prev && !isRetryableStatus(prev.status);
+}
+
+// 마스터 행이 '종료'·'중단'·'x' 인지 (후보에서 뺍니다)
+function isClosedStatus(v) {
+  const s = String(v === null || v === undefined ? '' : v).trim();
+  return s === '종료' || s === '중단' || /^x$/i.test(s);
+}
+
+// 시험시작 안내 메일의 기업명과 같은 착수 행 후보: 시험번호가 빈칸, 기업명이 같음 (종료·중단·x 제외). 순수 함수.
+// masterValues: 1행부터의 2차원 배열. 반환: [{ row, name }] (row 는 시트 행 번호)
+function findStartRowCandidates(masterValues, colMap, companyName, startRow) {
+  const want = normalizeCompanyName(companyName);
+  const tnCol = colMap['시험번호'], nmCol = colMap['기업명'], stCol = colMap['상태'];
+  if (!want || !tnCol || !nmCol) return [];
+  const out = [];
+  for (let r = startRow - 1; r < masterValues.length; r++) {
+    const row = masterValues[r];
+    if (String(row[tnCol - 1] === undefined ? '' : row[tnCol - 1]).trim() !== '') continue;
+    if (stCol && isClosedStatus(row[stCol - 1])) continue;
+    const name = String(row[nmCol - 1] === undefined ? '' : row[nmCol - 1]).trim();
+    if (normalizeCompanyName(name) === want) out.push({ row: r + 1, name: name });
+  }
+  return out;
+}
+
+// 제목 안에 기업명이 들어 있는 마스터 행 (할 일 메시지의 '후보' 표시용, 자동 반영하지 않음). 순수 함수.
+// 기업명이 2자 미만이거나 빈칸이면 후보가 없습니다. 종료·중단·x 행은 뺍니다.
+function findCompanyCandidates(masterValues, colMap, subject, startRow) {
+  const subj = normalizeCompanyName(subject);
+  const nmCol = colMap['기업명'], stCol = colMap['상태'];
+  if (!subj || !nmCol) return [];
+  const out = [];
+  for (let r = startRow - 1; r < masterValues.length; r++) {
+    const row = masterValues[r];
+    if (stCol && isClosedStatus(row[stCol - 1])) continue;
+    const name = String(row[nmCol - 1] === undefined ? '' : row[nmCol - 1]).trim();
+    const n = normalizeCompanyName(name);
+    if (n.length >= 2 && subj.includes(n)) out.push({ row: r + 1, name: name });
+  }
+  return out;
 }
 
 // row 가 있으면 그 행을 고치고(재시도), 없으면 새 행을 붙입니다.
