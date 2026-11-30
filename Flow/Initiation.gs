@@ -1,5 +1,6 @@
 // 착수 메일 전용 처리 로직 (시험번호 없음, 새 행 생성)
-function processInitiationEmails(masterSheet, logSheet, headers, processedIds, writer, deadline) {
+// logState: getLogState() 결과. 2단계(v1.9): 같은 실행의 진행 처리와 공유합니다 (여기서 쓴 메시지는 그 상태에 추가)
+function processInitiationEmails(masterSheet, logSheet, headers, logState, writer, deadline) {
   const threads = GmailApp.search(getSetting('INIT_SEARCH_QUERY', CONFIG.INIT_SEARCH_QUERY));
   const keys = headers.map(h => (h ? normalizeHeader(h) : ''));   // C2: 헤더 정규화
   const skipCols = getFormulaColumnIndexes(headers);
@@ -8,7 +9,7 @@ function processInitiationEmails(masterSheet, logSheet, headers, processedIds, w
     const messages = thread.getMessages();
     for (const msg of messages) {
       const msgId = msg.getId();
-      if (processedIds.has(msgId)) continue;
+      if (isAlreadyProcessed(logState, msgId)) continue;
       // B3: 시간이 다 되면 처리로그 없이 끝냅니다 (다음 실행에서 이어서 처리)
       if (deadline && deadline.expired()) {
         Logger.log('⏱️ 실행 시간 5분이 지나 남은 착수 메일은 다음 실행에서 처리합니다.');
@@ -40,6 +41,7 @@ function processInitiationEmails(masterSheet, logSheet, headers, processedIds, w
         writer.setCell(masterSheet, rowIndex, i + 1, v, { msgId: msgId, testNumber: '', colName: k, reason: '착수메일: 새 행 생성' });
       });
       writer.log(logSheet, msgId, date, `착수메일 인식: ${rowIndex}행 생성 성공 (시험시작일: ${initData['시험시작일']})`, '');
+      logState[msgId] = { row: undefined, status: LOG_STATUS.DONE, attempts: 0 };
     }
   }
 }
