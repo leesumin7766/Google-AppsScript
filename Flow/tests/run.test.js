@@ -142,7 +142,8 @@ test('DRY_RUN 진행: 시트에 행이 없는 시험번호는 확인 큐·처리
   const { flow, ss } = setup({ dry: true, gsThreads: [fakeThread('th9', [F.MAIL.noRow])], llmResponse: llm() });
   flow.runProgressCheck();
   assert.strictEqual(flow.fetches.length, 0);
-  assert.ok(simObjs(ss).some(r => r.탭 === '확인 큐' && r.사유.includes('행없음: 마스터에 TTA-26-09999 행이 없음')));
+  assert.ok(simObjs(ss).some(r => r.탭 === '할 일' && r.새값.includes('마스터에 행 추가: TTA-26-09999')));
+  assert.ok(!simObjs(ss).some(r => r.탭 === '확인 큐'), '확인 큐에는 쓰지 않음');
   assert.ok(simObjs(ss).some(r => r.탭 === '처리로그' && r.새값.startsWith('행없음')));
 });
 
@@ -1020,27 +1021,27 @@ test('[D1] 열이 없으면 실행 로그에 남기고, 시험번호 열이 없�
 const NO_ROW_REASON = '행없음: 마스터에 TTA-26-09999 행이 없음';
 const noRowSheet = () => F.makeSpreadsheet(F.COPY_ID, F.makeMaster({ rows: [progressRow()] }));
 
-test('[행없음] 행 없는 메일: 확인 큐 1행(열=시험번호, 제안값=그 번호) + 처리로그 행없음, LLM 은 부르지 않음', () => {
+test('[행없음] 행 없는 메일: 할 일 1행(시험번호 칸 채움, 상태 신규) + 처리로그 행없음, 확인 큐 0행, LLM 은 부르지 않음', () => {
   const ss = noRowSheet();
   const f = progressRun(ss, { gsThreads: [fakeThread('th9', [F.MAIL.noRow])], llmResponse: llm() });
   assert.strictEqual(f.fetches.length, 0);
-  const q = queueRows(ss.getSheetByName('확인 큐'));
-  assert.strictEqual(q.length, 1);
-  assert.strictEqual(q[0]['열'], '시험번호');
-  assert.strictEqual(q[0]['제안값'], 'TTA-26-09999');
-  assert.strictEqual(q[0]['시험번호'], 'TTA-26-09999');
-  assert.strictEqual(q[0]['사유'], NO_ROW_REASON);
-  assert.strictEqual(q[0]['처리'], '대기');
+  assert.strictEqual(queueRows(ss.getSheetByName('확인 큐')).length, 0, '확인 큐는 적용할 수 없는 행이므로 넣지 않음');
+  const t = todoRows(ss.getSheetByName('할 일'));
+  assert.strictEqual(t.length, 1);
+  assert.strictEqual(t[0].시험번호, 'TTA-26-09999');
+  assert.strictEqual(t[0].내용, "마스터에 행 추가: TTA-26-09999 — '[GS] TTA-26-09999 없는회사, 문의' 메일");
+  assert.strictEqual(t[0].상태, '신규');
   const lr = logRows(ss.getSheetByName('처리로그'));
   assert.deepStrictEqual(lr.map(r => [r.id, r.결과, r.상태]), [['prog-9', NO_ROW_REASON, '행없음']]);
 });
 
-test('[행없음] 이미 행없음인 메일이 또 행이 없으면 확인 큐·처리로그에 다시 쓰지 않음', () => {
+test('[행없음] 이미 행없음인 메일이 또 행이 없으면 할 일·처리로그에 다시 쓰지 않음', () => {
   const ss = noRowSheet();
   const threads = [fakeThread('th9', [F.MAIL.noRow])];
   progressRun(ss, { gsThreads: threads, llmResponse: llm() });
   const f = progressRun(ss, { gsThreads: threads, llmResponse: llm() });
-  assert.strictEqual(queueRows(ss.getSheetByName('확인 큐')).length, 1);
+  assert.strictEqual(todoRows(ss.getSheetByName('할 일')).length, 1);
+  assert.strictEqual(queueRows(ss.getSheetByName('확인 큐')).length, 0);
   assert.strictEqual(logRows(ss.getSheetByName('처리로그')).length, 1);
   assert.strictEqual(f.fetches.length, 0);
 });
@@ -1057,7 +1058,8 @@ test('[행없음] 나중에 행이 생기면 정상 처리하고, 같은 처리�
   const lr = logRows(ss.getSheetByName('처리로그'));
   assert.strictEqual(lr.length, 1, '같은 행을 고쳤으므로 로그 행은 하나');
   assert.strictEqual(lr[0].상태, '완료');
-  assert.strictEqual(queueRows(ss.getSheetByName('확인 큐')).length, 1, '확인 큐 행은 지우지 않음');
+  assert.strictEqual(todoRows(ss.getSheetByName('할 일')).length, 1, '할 일 행은 지우지 않음');
+  assert.strictEqual(queueRows(ss.getSheetByName('확인 큐')).length, 0);
 });
 
 test('[내부] @tta.or.kr 동료 메일은 STEP A(담당자·기업명)를 건너뛰고, LLM 에는 업체 메일로 보냄', () => {

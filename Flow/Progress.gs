@@ -97,13 +97,15 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
 
       // 3. 시트에 등록된 시험번호 행이 없으면 LLM 을 부르지 않고 '행없음' 으로 남깁니다 (1단계 v1.8: 조용히 버리지 않음)
       if (!rowIndex) {
-        // 이미 행없음 으로 남긴 메일이면 확인 큐·처리로그에 다시 쓰지 않고 넘어갑니다 (행이 생기면 그때 처리)
+        // 이미 행없음 으로 남긴 메일이면 할 일·처리로그에 다시 쓰지 않고 넘어갑니다 (행이 생기면 그때 처리)
         if (prev && prev.status === LOG_STATUS.NO_ROW) {
           Logger.log(`⏳ [행없음]: '${testNumber}' 행이 아직 없습니다. 다음 주기에 다시 봅니다. (메일 ID: ${msgId})`);
           continue;
         }
         const reason = `행없음: 마스터에 ${testNumber} 행이 없음`;
-        writeQueue(testNumber, [{ colName: '시험번호', current: '', value: testNumber, reason: reason }], '', reason);
+        // 시험번호 문제는 확인 큐가 아니라 할 일로 (d0c081b 규칙: 확인 큐는 마스터에 적용할 수 있는 변경만)
+        buildTodoRows([{ 내용: `마스터에 행 추가: ${testNumber} — '${subject}' 메일`, 기한: null }], testNumber, msgId, nowText(), todoKeys)
+          .forEach(row => writer.appendRow(todoSheet, row, { msgId: msgId, testNumber: testNumber, reason: '할 일 추가: 행없음' }));
         writer.log(logSheet, msgId, date, reason, testNumber, { status: LOG_STATUS.NO_ROW, row: logRow });
         continue;
       }
