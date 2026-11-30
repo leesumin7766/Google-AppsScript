@@ -57,10 +57,16 @@ function findRowByTestNumber(sheet, testNumColIndex, testNumber, startRowIndex) 
 
 // ---------------------------------------------------------------------------
 // 처리로그 (2단계 A2): A 메시지ID · B 처리 시각 · C 결과 · D 상태 · E 시도횟수
-//   상태: 완료 / 재시도대기 / 포기 / 확인대기.  D열이 빈 예전 행은 '완료' 로 봅니다.
+//   상태: 완료 / 재시도대기 / 포기 / 확인대기 / 행없음 / 제외.  D열이 빈 예전 행은 '완료' 로 봅니다.
 // ---------------------------------------------------------------------------
 const LOG_HEADERS = ['메시지ID', '처리 시각', '결과', '상태', '시도횟수'];
-const LOG_STATUS = { DONE: '완료', RETRY: '재시도대기', GIVE_UP: '포기', QUEUED: '확인대기' };
+const LOG_STATUS = { DONE: '완료', RETRY: '재시도대기', GIVE_UP: '포기', QUEUED: '확인대기', NO_ROW: '행없음', EXCLUDED: '제외' };
+
+// 다음 실행에서 같은 메일을 다시 볼 상태 (순수 함수)
+//   재시도대기: 시도횟수 3회까지 다시 부름 / 행없음: 마스터에 시험번호 행이 생길 때까지 다시 봄 (횟수 제한 없음)
+function isRetryableStatus(status) {
+  return status === LOG_STATUS.RETRY || status === LOG_STATUS.NO_ROW;
+}
 
 // D1·E1 이 비어 있으면 헤더를 적습니다. 다른 값이 있으면 false (호출 쪽은 실행을 멈춤).
 // DRY_RUN 이면 처리로그를 바꾸지 않고 검사만 합니다.
@@ -101,10 +107,10 @@ function getLogState(logSheet) {
   return state;
 }
 
-// 다시 처리하지 않을 메시지ID (재시도대기 는 빠짐)
+// 다시 처리하지 않을 메시지ID (재시도대기·행없음 은 빠짐)
 function getProcessedMessageIds(logSheet) {
   const state = getLogState(logSheet);
-  return new Set(Object.keys(state).filter(id => state[id].status !== LOG_STATUS.RETRY));
+  return new Set(Object.keys(state).filter(id => !isRetryableStatus(state[id].status)));
 }
 
 // row 가 있으면 그 행을 고치고(재시도), 없으면 새 행을 붙입니다.

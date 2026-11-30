@@ -21,6 +21,11 @@ const CONFIG = {
   SHARED_MAIL_DOMAINS: ['tta.or.kr', 'gmail.com', 'naver.com', 'daum.net', 'hanmail.net', 'kakao.com',
                         'nate.com', 'outlook.com', 'hotmail.com'],
 
+  // 1단계(v1.8): 내부 메일 도메인. 발신 주소가 여기 있으면 시험원(동료) 메일로 보고 STEP A 를 건너뜁니다 (MY_EMAIL 도 포함)
+  INTERNAL_DOMAINS: ['tta.or.kr'],
+  // 1단계(v1.8): 테스트용 시험번호(TTA-26-99xxx). 찾으면 LLM·시트 반영 없이 처리로그에 '제외' 로 한 번만 남깁니다
+  EXCLUDE_TEST_NUMBER_REGEX: /^TTA-26-99\d{3}$/i,
+
   // A2: LLM 실패 시 최대 시도 횟수
   LLM_MAX_ATTEMPTS: 3,
   // 2026-11-07 실환경: Gemini 가 503 을 자주 주고 한 번에 3분 넘게 걸리기도 함

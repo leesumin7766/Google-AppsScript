@@ -137,11 +137,13 @@ test('DRY_RUN 진행: 마스터·확인 큐·처리로그 그대로, GitHub 호�
   assert.ok(recs.some(r => r.탭 === 'LLM' && r.새값.includes('"열갱신"')));
 });
 
-test('DRY_RUN 진행: 시트에 행이 없는 시험번호는 메모만 남기고 LLM 을 부르지 않음', () => {
+test('DRY_RUN 진행: 시트에 행이 없는 시험번호는 확인 큐·처리로그(행없음)에 쓰려던 것을 기록하고 LLM 을 부르지 않음', () => {
+  // 1단계(v1.8): 예전에는 메모만 남기고 조용히 건너뛰었음 → 이제 행없음으로 기록
   const { flow, ss } = setup({ dry: true, gsThreads: [fakeThread('th9', [F.MAIL.noRow])], llmResponse: llm() });
   flow.runProgressCheck();
   assert.strictEqual(flow.fetches.length, 0);
-  assert.ok(simObjs(ss).some(r => r.시험번호 === 'TTA-26-09999' && r.새값 === '시트에 시험번호 행 없음'));
+  assert.ok(simObjs(ss).some(r => r.탭 === '확인 큐' && r.사유.includes('행없음: 마스터에 TTA-26-09999 행이 없음')));
+  assert.ok(simObjs(ss).some(r => r.탭 === '처리로그' && r.새값.startsWith('행없음')));
 });
 
 test('DRY_RUN 은 같은 실행 안에서 앞 메일이 "쓴 셈 친" 값을 다음 메일이 읽음 (실제 실행과 같은 판단)', () => {
@@ -1010,6 +1012,81 @@ test('[D1] 열이 없으면 실행 로그에 남기고, 시험번호 열이 없�
   b.flow.runProgressCheck();
   assert.strictEqual(b.flow.fetches.length, 0);
   assert.ok(b.flow.logs.some(l => l.includes("'시험번호' 열이 없어")));
+});
+
+// =========================================================================
+// 1단계 (v1.8): 행없음 · 내부 메일 · 테스트 메일 제외 (조용한 건너뛰기 제거)
+// =========================================================================
+const NO_ROW_REASON = '행없음: 마스터에 TTA-26-09999 행이 없음';
+const noRowSheet = () => F.makeSpreadsheet(F.COPY_ID, F.makeMaster({ rows: [progressRow()] }));
+
+test('[행없음] 행 없는 메일: 확인 큐 1행(열=시험번호, 제안값=그 번호) + 처리로그 행없음, LLM 은 부르지 않음', () => {
+  const ss = noRowSheet();
+  const f = progressRun(ss, { gsThreads: [fakeThread('th9', [F.MAIL.noRow])], llmResponse: llm() });
+  assert.strictEqual(f.fetches.length, 0);
+  const q = queueRows(ss.getSheetByName('확인 큐'));
+  assert.strictEqual(q.length, 1);
+  assert.strictEqual(q[0]['열'], '시험번호');
+  assert.strictEqual(q[0]['제안값'], 'TTA-26-09999');
+  assert.strictEqual(q[0]['시험번호'], 'TTA-26-09999');
+  assert.strictEqual(q[0]['사유'], NO_ROW_REASON);
+  assert.strictEqual(q[0]['처리'], '대기');
+  const lr = logRows(ss.getSheetByName('처리로그'));
+  assert.deepStrictEqual(lr.map(r => [r.id, r.결과, r.상태]), [['prog-9', NO_ROW_REASON, '행없음']]);
+});
+
+test('[행없음] 이미 행없음인 메일이 또 행이 없으면 확인 큐·처리로그에 다시 쓰지 않음', () => {
+  const ss = noRowSheet();
+  const threads = [fakeThread('th9', [F.MAIL.noRow])];
+  progressRun(ss, { gsThreads: threads, llmResponse: llm() });
+  const f = progressRun(ss, { gsThreads: threads, llmResponse: llm() });
+  assert.strictEqual(queueRows(ss.getSheetByName('확인 큐')).length, 1);
+  assert.strictEqual(logRows(ss.getSheetByName('처리로그')).length, 1);
+  assert.strictEqual(f.fetches.length, 0);
+});
+
+test('[행없음] 나중에 행이 생기면 정상 처리하고, 같은 처리로그 행이 행없음 → 완료 로 바뀜', () => {
+  const ss = noRowSheet();
+  const threads = [fakeThread('th9', [F.MAIL.noRow])];
+  progressRun(ss, { gsThreads: threads, llmResponse: llm() });
+  // 시험번호 TTA-26-09999 행을 4행에 추가 (사람이 시트에 적은 것)
+  const master = ss.getSheetByName('마스터');
+  master.set(4, F.col('시험번호'), 'TTA-26-09999');
+  master.set(4, F.col('상태'), '진행');
+  progressRun(ss, { gsThreads: threads, llmResponse: llm() });
+  const lr = logRows(ss.getSheetByName('처리로그'));
+  assert.strictEqual(lr.length, 1, '같은 행을 고쳤으므로 로그 행은 하나');
+  assert.strictEqual(lr[0].상태, '완료');
+  assert.strictEqual(queueRows(ss.getSheetByName('확인 큐')).length, 1, '확인 큐 행은 지우지 않음');
+});
+
+test('[내부] @tta.or.kr 동료 메일은 STEP A(담당자·기업명)를 건너뛰고, LLM 에는 업체 메일로 보냄', () => {
+  const { flow, master } = setup({
+    master: F.makeMaster({ rows: [progressRow()] }),
+    gsThreads: [fakeThread('th1', [Object.assign({}, F.MAIL.progress1, { from: '동료 <colleague@tta.or.kr>' })])],
+    llmResponse: llm(),
+  });
+  flow.runProgressCheck();
+  assert.strictEqual(master.get(3, F.col('담당자')), '');
+  assert.strictEqual(master.get(3, F.col('기업명')), '');
+  // 시스템 프롬프트(systemInstruction) 안에 있으므로 전체 payload 에서 찾습니다
+  const payload = flow.fetches.filter(x => x.url.includes('generativelanguage')).pop().options.payload;
+  assert.ok(payload.includes('발신자 구분: 업체'), 'callGeminiAPI 에는 isMyEmail 그대로(내부 메일도 업체로)');
+});
+
+test('[제외] TTA-26-99001 테스트 메일: LLM·시트 반영 없이 처리로그 제외 한 번, 다음 실행에서는 건너뜀', () => {
+  const testMail = { id: 'prog-t1', subject: '[GS] TTA-26-99001 테스트회사, 문의', from: '시험 <test@ganada.example>',
+                     date: '2026-11-06T16:00:00+09:00', body: '테스트 메일입니다.\n' };
+  const ss = noRowSheet();
+  const threads = [fakeThread('th-t', [testMail])];
+  const f1 = progressRun(ss, { gsThreads: threads, llmResponse: llm() });
+  assert.strictEqual(f1.fetches.length, 0);
+  assert.deepStrictEqual(logRows(ss.getSheetByName('처리로그')).map(r => [r.id, r.결과, r.상태]),
+                         [['prog-t1', '테스트 메일 제외: TTA-26-99001', '제외']]);
+  assert.strictEqual(queueRows(ss.getSheetByName('확인 큐')).length, 0);
+  const f2 = progressRun(ss, { gsThreads: threads, llmResponse: llm() });
+  assert.strictEqual(f2.fetches.length, 0);
+  assert.strictEqual(logRows(ss.getSheetByName('처리로그')).length, 1);
 });
 
 // =========================================================================
