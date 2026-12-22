@@ -57,10 +57,16 @@ function findRowByTestNumber(sheet, testNumColIndex, testNumber, startRowIndex) 
 
 // ---------------------------------------------------------------------------
 // 처리로그 (2단계 A2): A 메시지ID · B 처리 시각 · C 결과 · D 상태 · E 시도횟수
-//   상태: 완료 / 재시도대기 / 포기 / 확인대기.  D열이 빈 예전 행은 '완료' 로 봅니다.
+//   상태: 완료 / 재시도대기 / 포기 / 확인대기 / 행없음 / 제외.  D열이 빈 예전 행은 '완료' 로 봅니다.
 // ---------------------------------------------------------------------------
 const LOG_HEADERS = ['메시지ID', '처리 시각', '결과', '상태', '시도횟수'];
-const LOG_STATUS = { DONE: '완료', RETRY: '재시도대기', GIVE_UP: '포기', QUEUED: '확인대기' };
+const LOG_STATUS = { DONE: '완료', RETRY: '재시도대기', GIVE_UP: '포기', QUEUED: '확인대기', NO_ROW: '행없음', EXCLUDED: '제외' };
+
+// 다음 실행에서 같은 메일을 다시 볼 상태 (순수 함수)
+//   재시도대기: 시도횟수 3회까지 다시 부름 / 행없음: 마스터에 시험번호 행이 생길 때까지 다시 봄 (횟수 제한 없음)
+function isRetryableStatus(status) {
+  return status === LOG_STATUS.RETRY || status === LOG_STATUS.NO_ROW;
+}
 
 // D1·E1 이 비어 있으면 헤더를 적습니다. 다른 값이 있으면 false (호출 쪽은 실행을 멈춤).
 // DRY_RUN 이면 처리로그를 바꾸지 않고 검사만 합니다.
@@ -101,10 +107,50 @@ function getLogState(logSheet) {
   return state;
 }
 
-// 다시 처리하지 않을 메시지ID (재시도대기 는 빠짐)
-function getProcessedMessageIds(logSheet) {
-  const state = getLogState(logSheet);
-  return new Set(Object.keys(state).filter(id => state[id].status !== LOG_STATUS.RETRY));
+// 2단계(v1.9): 착수·진행 처리가 같은 상태 객체를 씁니다. 메시지ID 가 이미 처리됐는지 (재시도대기·행없음 은 아님)
+function isAlreadyProcessed(logState, msgId) {
+  const prev = logState[msgId];
+  return !!prev && !isRetryableStatus(prev.status);
+}
+
+// 마스터 행이 '종료'·'중단'·'x' 인지 (후보에서 뺍니다)
+function isClosedStatus(v) {
+  const s = String(v === null || v === undefined ? '' : v).trim();
+  return s === '종료' || s === '중단' || /^x$/i.test(s);
+}
+
+// 시험시작 안내 메일의 기업명과 같은 착수 행 후보: 시험번호가 빈칸, 기업명이 같음 (종료·중단·x 제외). 순수 함수.
+// masterValues: 1행부터의 2차원 배열. 반환: [{ row, name }] (row 는 시트 행 번호)
+function findStartRowCandidates(masterValues, colMap, companyName, startRow) {
+  const want = normalizeCompanyName(companyName);
+  const tnCol = colMap['시험번호'], nmCol = colMap['기업명'], stCol = colMap['상태'];
+  if (!want || !tnCol || !nmCol) return [];
+  const out = [];
+  for (let r = startRow - 1; r < masterValues.length; r++) {
+    const row = masterValues[r];
+    if (String(row[tnCol - 1] === undefined ? '' : row[tnCol - 1]).trim() !== '') continue;
+    if (stCol && isClosedStatus(row[stCol - 1])) continue;
+    const name = String(row[nmCol - 1] === undefined ? '' : row[nmCol - 1]).trim();
+    if (normalizeCompanyName(name) === want) out.push({ row: r + 1, name: name });
+  }
+  return out;
+}
+
+// 제목 안에 기업명이 들어 있는 마스터 행 (할 일 메시지의 '후보' 표시용, 자동 반영하지 않음). 순수 함수.
+// 기업명이 2자 미만이거나 빈칸이면 후보가 없습니다. 종료·중단·x 행은 뺍니다.
+function findCompanyCandidates(masterValues, colMap, subject, startRow) {
+  const subj = normalizeCompanyName(subject);
+  const nmCol = colMap['기업명'], stCol = colMap['상태'];
+  if (!subj || !nmCol) return [];
+  const out = [];
+  for (let r = startRow - 1; r < masterValues.length; r++) {
+    const row = masterValues[r];
+    if (stCol && isClosedStatus(row[stCol - 1])) continue;
+    const name = String(row[nmCol - 1] === undefined ? '' : row[nmCol - 1]).trim();
+    const n = normalizeCompanyName(name);
+    if (n.length >= 2 && subj.includes(n)) out.push({ row: r + 1, name: name });
+  }
+  return out;
 }
 
 // row 가 있으면 그 행을 고치고(재시도), 없으면 새 행을 붙입니다.

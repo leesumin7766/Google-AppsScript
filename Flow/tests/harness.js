@@ -7,7 +7,7 @@ const vm = require('vm');
 
 const FLOW_DIR = path.join(__dirname, '..');
 const GS_FILES = ['Config.gs', 'Utils.gs', 'Parser.gs', 'Llm.gs', 'Writer.gs', 'Tabs.gs',
-                  'Initiation.gs', 'Progress.gs', 'Github.gs', 'Main.gs'];
+                  'Initiation.gs', 'Progress.gs', 'Main.gs'];
 
 // ---- 가짜 시트 -------------------------------------------------------------
 class FakeSheet {

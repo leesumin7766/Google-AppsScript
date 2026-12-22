@@ -151,3 +151,33 @@ function cleanEmailBody(body) {
 function isBodyNearlyEmpty(text) {
   return String(text || '').replace(/\s/g, '').length < 5;
 }
+
+// ---------------------------------------------------------------------------
+// 시험시작 안내 메일 (2단계 v1.9). 순수 함수.
+//   "[TTA] TTA-26-03488 ㈜위해관리연구소, GS시험 시작 안내" 같은 제목: 시험번호가 처음 나오는 메일이라 착수 행과 맞춥니다.
+// ---------------------------------------------------------------------------
+// Re:/Fwd:/RE:/FW: 가 아니고, "시험 시작 안내" 를 포함하고, 시험번호가 있으면 true
+function isTestStartNotice(subject) {
+  const s = String(subject || '').trim();
+  if (/^(Re|Fwd|FW|FWD)\s*:/i.test(s)) return false;
+  return /시험\s*시작\s*안내/.test(s) && CONFIG.TEST_NUM_REGEX.test(s);
+}
+
+// 시험번호 뒤부터 첫 `,` 또는 ` - ` 앞까지가 기업명
+//   "[TTA] TTA-26-02764 한호산업 ㈜, R&D 검증 시험 시작 안내" → "한호산업 ㈜"
+function parseCompanyFromStartSubject(subject, testNumber) {
+  const s = String(subject || '');
+  if (!testNumber) return '';
+  const m = s.match(new RegExp(escapeRegExp(testNumber), 'i'));
+  if (!m) return '';
+  const rest = s.slice(m.index + m[0].length);
+  return rest.split(/,|\s-\s/)[0].trim();
+}
+
+// 기업명 비교용: ㈜ · (주) · 주식회사 · 공백 · 쉼표 를 빼고 소문자로 (순수 함수)
+function normalizeCompanyName(name) {
+  return String(name || '')
+    .replace(/㈜|\(\s*주\s*\)|（\s*주\s*）|주식회사/g, '')
+    .replace(/[\s,]/g, '')
+    .toLowerCase();
+}

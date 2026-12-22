@@ -1,5 +1,5 @@
 // GS 라벨 진행 메일 처리 로직 (시험번호 매칭, LLM 일정 추출, 시트 갱신, 확인 큐, 할 일)
-// logState: getLogState() 결과. '재시도대기' 인 메일만 다시 처리합니다.
+// logState: getLogState() 결과. '재시도대기'·'행없음' 인 메일만 다시 처리합니다.
 function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colMap, headers, logState, writer, deadline) {
   const label = GmailApp.getUserLabelByName(CONFIG.LABEL_NAME);
   if (!label) {
@@ -31,9 +31,9 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
 
     for (const msg of messages) {
       const msgId = msg.getId();
-      // 1. 이미 처리된 메일이면 스킵 (재시도대기 는 다시 처리)
+      // 1. 이미 처리된 메일이면 스킵 (재시도대기·행없음 은 다시 처리)
       const prev = logState[msgId];
-      if (prev && prev.status !== LOG_STATUS.RETRY) continue;
+      if (prev && !isRetryableStatus(prev.status)) continue;
       const prevAttempts = prev ? prev.attempts : 0;
       const logRow = prev ? prev.row : undefined;
 
@@ -47,7 +47,10 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
       const sender = msg.getFrom();
       const date = msg.getDate();
       const body = msg.getPlainBody();
-      const isMyEmail = extractEmails(sender).includes(CONFIG.MY_EMAIL.toLowerCase());
+      const senderEmails = extractEmails(sender);
+      const isMyEmail = senderEmails.includes(CONFIG.MY_EMAIL.toLowerCase());
+      // 1단계(v1.8): 내부 메일 = 내 주소 또는 내부 도메인(동료 @tta.or.kr). STEP A 건너뜀·시험번호 찾기(받는 사람 쪽)에 씀
+      const isInternal = isMyEmail || senderEmails.some(e => CONFIG.INTERNAL_DOMAINS.includes(emailDomain(e)));
 
       // B2: 확인 큐에 변경 1건당 1행
       const writeQueue = (testNumber, items, llmRaw, fallbackReason) => {
@@ -61,7 +64,7 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
         threadSubjects: threadSubjects,
         from: sender,
         to: [msg.getTo ? msg.getTo() : '', msg.getCc ? msg.getCc() : ''].join(', '),
-        isMyEmail: isMyEmail,
+        isMyEmail: isInternal,
         masterValues: () => writer.getAllValues(masterSheet, headers.length),
         colMap: colMap,
       });
@@ -84,13 +87,63 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
                     `${resolved.source} 에서 찾음`);
       }
 
-      const rowIndex = findRowByTestNumber(masterSheet, colMap['시험번호'], testNumber, CONFIG.DATA_START_ROW);
+      // 1단계(v1.8): 테스트용 시험번호(TTA-26-99xxx)는 LLM·시트 반영 없이 '제외' 로 한 번만 남깁니다
+      if (CONFIG.EXCLUDE_TEST_NUMBER_REGEX.test(testNumber)) {
+        writer.log(logSheet, msgId, date, `테스트 메일 제외: ${testNumber}`, testNumber, { status: LOG_STATUS.EXCLUDED, row: logRow });
+        continue;
+      }
 
-      // 3. 시트에 등록된 시험번호가 없으면 스킵 (LLM 미호출)
+      let rowIndex = findRowByTestNumber(masterSheet, colMap['시험번호'], testNumber, CONFIG.DATA_START_ROW);
+
+      // 2단계(v1.9): 시험시작 안내 메일(시험번호 O, 행 X)이면 착수 행에 번호를 채우거나 새 행을 만듭니다.
+      //   착수 행과 기업명이 같은 행이 1개 → 그 행의 시험번호 칸에 씀 / 0개 → 새 행 (기업명·년도·시험번호만) / 2개 이상 → 자동 반영 안 함(행없음)
+      const startCompany = isTestStartNotice(subject) ? parseCompanyFromStartSubject(subject, testNumber) : null;
+      let startCandidates = [];
+      if (!rowIndex && startCompany !== null) {
+        const masterVals = writer.getAllValues(masterSheet, headers.length);
+        startCandidates = findStartRowCandidates(masterVals, colMap, startCompany, CONFIG.DATA_START_ROW);
+        const ctx = { msgId: msgId, testNumber: testNumber };
+        if (startCandidates.length === 1) {
+          rowIndex = startCandidates[0].row;
+          writer.setCell(masterSheet, rowIndex, colMap['시험번호'], testNumber,
+                         Object.assign({ colName: '시험번호', reason: '시험시작 안내: 착수 행에 시험번호 채움' }, ctx));
+          Logger.log(`🔎 시험시작 안내: ${rowIndex}행(착수 행)에 ${testNumber} 를 채웠습니다. (메일 ID: ${msgId})`);
+        } else if (startCandidates.length === 0 && startCompany && colMap['기업명'] && colMap['년도']) {
+          // C1 규칙: 수식 열을 뺀 모든 열 기준으로 새 행 위치를 정하고, 쓰기 전에 비었는지 다시 확인
+          const skipCols = getFormulaColumnIndexes(headers);
+          const newRow = findNewRowIndex(masterVals, skipCols, CONFIG.DATA_START_ROW);
+          if (rowHasData(writer.getRowValues(masterSheet, newRow, headers.length), skipCols)) {
+            Logger.log(`⚠️ 시험시작 메일 보류: ${newRow}행이 비어 있지 않습니다. 다음 주기에 다시 확인합니다. (메일 ID: ${msgId})`);
+            continue;
+          }
+          writer.setCell(masterSheet, newRow, colMap['시험번호'], testNumber,
+                         Object.assign({ colName: '시험번호', reason: '시험시작 안내: 새 행' }, ctx));
+          writer.setCell(masterSheet, newRow, colMap['기업명'], startCompany,
+                         Object.assign({ colName: '기업명', reason: '시험시작 안내: 새 행 (제목의 기업명)' }, ctx));
+          writer.setCell(masterSheet, newRow, colMap['년도'], yearFromTestNumber(testNumber),
+                         Object.assign({ colName: '년도', reason: '시험시작 안내: 새 행 (시험번호의 년도)' }, ctx));
+          rowIndex = newRow;
+          Logger.log(`🆕 시험시작 안내: ${newRow}행에 ${testNumber} 새 행을 만들었습니다. (메일 ID: ${msgId})`);
+        }
+      }
+
+      // 3. 시트에 등록된 시험번호 행이 없으면 LLM 을 부르지 않고 '행없음' 으로 남깁니다 (1단계 v1.8: 조용히 버리지 않음)
       if (!rowIndex) {
-        Logger.log(`⏳ [대기]: 시트에 '${testNumber}' 행이 아직 기입되지 않아 다음 주기에 다시 확인합니다. (메일 ID: ${msgId})`);
-        writer.note({ msgId: msgId, testNumber: testNumber, reason: '처리로그 없음 → 다음 주기에 다시 확인' }, CONFIG.MASTER_SHEET_NAME, '시트에 시험번호 행 없음');
-        continue; // logMessage를 호출하지 않아야 다음 실행 때 다시 읽어옵니다.
+        // 이미 행없음 으로 남긴 메일이면 할 일·처리로그에 다시 쓰지 않고 넘어갑니다 (행이 생기면 그때 처리)
+        if (prev && prev.status === LOG_STATUS.NO_ROW) {
+          Logger.log(`⏳ [행없음]: '${testNumber}' 행이 아직 없습니다. 다음 주기에 다시 봅니다. (메일 ID: ${msgId})`);
+          continue;
+        }
+        const reason = `행없음: 마스터에 ${testNumber} 행이 없음`;
+        // 2단계(v1.9): 기업명이 맞는 후보 행을 할 일에 표시만 합니다 (자동 반영 안 함)
+        const hintRows = startCompany !== null ? startCandidates
+          : findCompanyCandidates(writer.getAllValues(masterSheet, headers.length), colMap, subject, CONFIG.DATA_START_ROW);
+        const hint = hintRows.length ? ` (후보: ${hintRows.map(c => `${c.row}행 ${c.name}`).join(', ')})` : '';
+        // 시험번호 문제는 확인 큐가 아니라 할 일로 (d0c081b 규칙: 확인 큐는 마스터에 적용할 수 있는 변경만)
+        buildTodoRows([{ 내용: `마스터에 행 추가: ${testNumber} — '${subject}' 메일${hint}`, 기한: null }], testNumber, msgId, nowText(), todoKeys)
+          .forEach(row => writer.appendRow(todoSheet, row, { msgId: msgId, testNumber: testNumber, reason: '할 일 추가: 행없음' }));
+        writer.log(logSheet, msgId, date, reason, testNumber, { status: LOG_STATUS.NO_ROW, row: logRow });
+        continue;
       }
 
       newProcessedCount++; // 유효한 신규 메일 감지
@@ -102,8 +155,8 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
       // [STEP A] 정형 데이터 파싱 기입 (년도, 기업명, 담당자)
       // A4: 내가 보낸 메일이면 건너뜁니다 (내 이름·서명을 담당자로 넣지 않게)
       // ----------------------------------------------------
-      if (isMyEmail) {
-        writer.note({ msgId: msgId, testNumber: testNumber, reason: 'A4' }, CONFIG.MASTER_SHEET_NAME, '내 메일 — STEP A 건너뜀');
+      if (isInternal) {
+        writer.note({ msgId: msgId, testNumber: testNumber, reason: 'A4' }, CONFIG.MASTER_SHEET_NAME, '내부 메일(나·동료) — STEP A 건너뜀');
       } else {
         const parsedInfo = parseBasicInfo(subject, sender, cleanBody, testNumber);
         ['년도', '기업명', '담당자'].forEach(headerName => {
@@ -209,7 +262,6 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
         writer.log(logSheet, msgId, date, `LLM: 시트 반영 완료 (${testNumber})`, testNumber,
                    { status: LOG_STATUS.DONE, attempts: attempts, row: logRow });
       }
-      // B1: 옵시디언(GitHub) 갱신은 하지 않습니다 (Github.gs 는 남겨 두되 호출하지 않음)
     }
   }
 
