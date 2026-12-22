@@ -176,7 +176,7 @@ test('실제 모드(DRY_RUN 끔)는 예전처럼 마스터·처리로그에 씀'
   flow.runProgressCheck();
   assert.strictEqual(master.get(3, F.col('패치')), '2026-11-20');
   assert.strictEqual(master.get(3, F.col('진행상황')), '[11/06] 패치 일정 안내');
-  assert.strictEqual(log.get(2, 3), 'LLM: 시트 반영 완료 (TTA-26-00001)');
+  assert.strictEqual(log.get(2, 3), 'LLM: 시트 반영 완료 — 일정 1개 반영 (TTA-26-00001)');
   assert.strictEqual(ss.getSheetByName('시뮬레이션'), null);
 });
 
@@ -593,7 +593,7 @@ test('[A3] 스레드에도 없으면 발신 도메인을 담당자 메일 도메
 test('[A3] 내가 보낸 메일은 받는 사람 도메인으로 맞춤', () => {
   const { flow, master } = setup({
     master: F.makeMaster({ rows: [progressRow({ 담당자: 'hong@ganada.example' })] }),
-    gsThreads: [fakeThread('th1', [noNumber({ from: '나 <hojun7766@tta.or.kr>', to: '홍길동 <hong@ganada.example>' })])],
+    gsThreads: [fakeThread('th1', [noNumber({ from: `나 <${F.MY_EMAIL}>`, to: '홍길동 <hong@ganada.example>' })])],
     llmResponse: llm({ 열갱신: [{ 열: '패치', 값: '2026-11-20' }] }),
   });
   flow.runProgressCheck();
@@ -627,7 +627,7 @@ test('[A3] 후보가 없거나(공용 메일) 여러 개면 할 일(시험번호
 test('[A4] 내가 보낸 메일이면 STEP A(년도·기업명·담당자)를 건너뜀', () => {
   const { flow, master } = setup({
     master: F.makeMaster({ rows: [progressRow()] }),
-    gsThreads: [fakeThread('th1', [Object.assign({}, F.MAIL.progress1, { from: '이시험 <HOJUN7766@tta.or.kr>' })])],
+    gsThreads: [fakeThread('th1', [Object.assign({}, F.MAIL.progress1, { from: `이시험 <${F.MY_EMAIL.toUpperCase()}>` })])],
     llmResponse: llm(),
   });
   flow.runProgressCheck();
@@ -770,7 +770,7 @@ test('[B2] 확인 큐: 머리글·처리 드롭다운, 변경 1건당 1행, 보�
   const q = queueRows(queue);
   assert.deepStrictEqual(q.map(r => [r.ID, r.열, r.처리]), [['Q-prog-1-1', '패치', '대기'], ['Q-prog-1-2', '시험종료일', '대기']]);
   // 2026-11-07: 계정이 여러 개인 브라우저에서도 맞는 계정으로 열리게 MY_EMAIL 을 넣음
-  assert.strictEqual(q[0]['메일 링크'], 'https://mail.google.com/mail/u/hojun7766@tta.or.kr/#all/th1');
+  assert.strictEqual(q[0]['메일 링크'], `https://mail.google.com/mail/u/${F.MY_EMAIL}/#all/th1`);
   assert.ok(q[0]['LLM 원문'].includes('"열갱신"'));
 });
 
@@ -933,7 +933,7 @@ test('[B4] API 키는 URL 이 아니라 x-goog-api-key 헤더로', () => {
 });
 
 // =========================================================================
-// 5단계 D2: 실제 메일 (sampleMail/)
+// 5단계 D2: 실제 메일 형식
 // =========================================================================
 const realRow = (over) => Object.assign({ 시험번호: 'TTA-26-00002', 상태: '진행', 시험시작일: F.kstDate('2026-11-08') }, over || {});
 const realLlm = () => llm({
@@ -943,7 +943,7 @@ const realLlm = () => llm({
 
 test('[D2] 실제 메일: 인용문 절삭이 일정 4줄과 업체 서명을 남김', () => {
   const body = loadFlow().cleanEmailBody(F.REAL_MAIL.schedule.body);
-  ['2026-11-27', '2026-12-11', '2026-12-23', '2026-12-30', 'usagi@chiikawa.com'].forEach(s => assert.ok(body.includes(s), s));
+  ['2026-11-27', '2026-12-11', '2026-12-23', '2026-12-30', 'usagi@chiikawa.example'].forEach(s => assert.ok(body.includes(s), s));
   assert.ok(!body.includes(String.fromCharCode(13)), 'CR 이 남음');
 });
 
@@ -953,7 +953,7 @@ test('[D2] 실제 메일: 제목에서 시험번호·기업명, LLM 본문에서
   assert.deepStrictEqual(Array.from(flow.extractTestNumbers([m.subject])), ['TTA-26-00002']);
   assert.strictEqual(flow.parseBasicInfo(m.subject, m.from, m.body)['기업명'], '주식회사 치이카와');
   const masked = flow.maskSensitiveData(flow.cleanEmailBody(m.body));
-  assert.ok(!masked.includes('010-7777-3333') && !masked.includes('010-9540-0035'), masked);
+  assert.ok(!masked.includes('010-3333-4444') && !masked.includes('010-1111-2222'), masked);
 });
 
 test('[D2] 실제 메일(내가 보냄): 일정 4개 반영, 담당자·기업명은 건드리지 않음, 처리로그 완료', () => {
@@ -964,7 +964,7 @@ test('[D2] 실제 메일(내가 보냄): 일정 4개 반영, 담당자·기업�
   });
   flow.runProgressCheck();
   const sent = lastLlmBody(flow);
-  assert.ok(sent.includes('2026-12-30') && !sent.includes('010-7777-3333'), 'LLM 에 보낸 본문');
+  assert.ok(sent.includes('2026-12-30') && !sent.includes('010-3333-4444'), 'LLM 에 보낸 본문');
   assert.strictEqual(master.get(3, F.col('1차결함')), '2026-11-27');
   assert.strictEqual(master.get(3, F.col('2차결함')), '2026-12-11');
   assert.strictEqual(master.get(3, F.col('패치')), '2026-12-23');
@@ -975,14 +975,14 @@ test('[D2] 실제 메일(내가 보냄): 일정 4개 반영, 담당자·기업�
 });
 
 test('[D2] 같은 메일을 업체가 보냈다면: 담당자 3줄(서명의 긴 직급)·기업명·년도를 채움', () => {
-  const vendor = Object.assign({}, F.REAL_MAIL.schedule, { id: 'real-1v', from: '우사기 <usagi@chiikawa.com>' });
+  const vendor = Object.assign({}, F.REAL_MAIL.schedule, { id: 'real-1v', from: '우사기 <usagi@chiikawa.example>' });
   const { flow, master } = setup({
     master: F.makeMaster({ rows: [realRow()] }),
     gsThreads: [fakeThread('th-real', [vendor])],
     llmResponse: realLlm(),
   });
   flow.runProgressCheck();
-  assert.strictEqual(master.get(3, F.col('담당자')), ['우사기 수석연구원', 'usagi@chiikawa.com', '***-****-****'].join(String.fromCharCode(10)));
+  assert.strictEqual(master.get(3, F.col('담당자')), ['우사기 수석연구원', 'usagi@chiikawa.example', '***-****-****'].join(String.fromCharCode(10)));
   assert.strictEqual(master.get(3, F.col('기업명')), '주식회사 치이카와');
   assert.strictEqual(String(master.get(3, F.col('년도'))), '2026');
 });
@@ -1102,37 +1102,37 @@ const masterWith = (rows, extra) => F.makeMaster(Object.assign({ rows }, extra |
 
 test('[v1.9] isTestStartNotice: 시험 시작 안내 + 시험번호만 true, Re:/Fwd: 와 번호 없는 착수 제목은 false', () => {
   const f = loadFlow();
-  assert.ok(f.isTestStartNotice('[TTA] TTA-26-03488 ㈜위해관리연구소, GS시험 시작 안내'));
-  assert.ok(f.isTestStartNotice('[TTA] TTA-26-02764 한호산업 ㈜, R&D 검증 시험 시작 안내'));
-  assert.ok(f.isTestStartNotice('[TTA] TTA-26-01979 (주)살루스케어 - V&V 시험 시작 안내'));
-  assert.ok(!f.isTestStartNotice('Re: [TTA] TTA-26-03488 ㈜위해관리연구소, GS시험 시작 안내'));
-  assert.ok(!f.isTestStartNotice('RE: [TTA] TTA-26-03488 ㈜위해관리연구소, GS시험 시작 안내'));
+  assert.ok(f.isTestStartNotice('[TTA] TTA-26-00102 ㈜라마바연구소, GS시험 시작 안내'));
+  assert.ok(f.isTestStartNotice('[TTA] TTA-26-00105 파하산업 ㈜, R&D 검증 시험 시작 안내'));
+  assert.ok(f.isTestStartNotice('[TTA] TTA-26-00106 (주)거너더케어 - V&V 시험 시작 안내'));
+  assert.ok(!f.isTestStartNotice('Re: [TTA] TTA-26-00102 ㈜라마바연구소, GS시험 시작 안내'));
+  assert.ok(!f.isTestStartNotice('RE: [TTA] TTA-26-00102 ㈜라마바연구소, GS시험 시작 안내'));
   assert.ok(!f.isTestStartNotice('GS 시험 인증 시작 안내'));
   assert.ok(!f.isTestStartNotice('[GS] TTA-26-00001 가나다소프트, 1차 결함리포트 회신'));
 });
 
 test('[v1.9] parseCompanyFromStartSubject: 시험번호 뒤 ~ 첫 , 또는 " - " 앞', () => {
   const f = loadFlow();
-  assert.strictEqual(f.parseCompanyFromStartSubject('[TTA] TTA-26-03488 ㈜위해관리연구소, GS시험 시작 안내', 'TTA-26-03488'), '㈜위해관리연구소');
-  assert.strictEqual(f.parseCompanyFromStartSubject('[TTA] TTA-26-02764 한호산업 ㈜, R&D 검증 시험 시작 안내', 'TTA-26-02764'), '한호산업 ㈜');
-  assert.strictEqual(f.parseCompanyFromStartSubject('[TTA] TTA-26-01979 (주)살루스케어 - V&V 시험 시작 안내', 'TTA-26-01979'), '(주)살루스케어');
+  assert.strictEqual(f.parseCompanyFromStartSubject('[TTA] TTA-26-00102 ㈜라마바연구소, GS시험 시작 안내', 'TTA-26-00102'), '㈜라마바연구소');
+  assert.strictEqual(f.parseCompanyFromStartSubject('[TTA] TTA-26-00105 파하산업 ㈜, R&D 검증 시험 시작 안내', 'TTA-26-00105'), '파하산업 ㈜');
+  assert.strictEqual(f.parseCompanyFromStartSubject('[TTA] TTA-26-00106 (주)거너더케어 - V&V 시험 시작 안내', 'TTA-26-00106'), '(주)거너더케어');
 });
 
 test('[v1.9] normalizeCompanyName: ㈜·(주)·주식회사·공백·쉼표 제거 + 소문자', () => {
   const f = loadFlow();
-  assert.strictEqual(f.normalizeCompanyName('한호산업 ㈜'), f.normalizeCompanyName('한호산업'));
-  assert.strictEqual(f.normalizeCompanyName('(주)살루스케어'), f.normalizeCompanyName('살루스케어'));
+  assert.strictEqual(f.normalizeCompanyName('파하산업 ㈜'), f.normalizeCompanyName('파하산업'));
+  assert.strictEqual(f.normalizeCompanyName('(주)거너더케어'), f.normalizeCompanyName('거너더케어'));
   assert.strictEqual(f.normalizeCompanyName('( 주 ) Salus, 케어'), 'salus케어');
-  assert.strictEqual(f.normalizeCompanyName('주식회사 위해'), '위해');
+  assert.strictEqual(f.normalizeCompanyName('주식회사 라마바'), '라마바');
 });
 
 test('[v1.9] 착수 행 1개가 기업명과 맞으면 그 행 시험번호 칸에 번호를 채우고 일정 반영 (새 행 없음)', () => {
-  const ss = F.makeSpreadsheet(F.COPY_ID, masterWith([{ 기업명: '㈜위해관리연구소', 상태: '접수' }]));
-  progressRun(ss, { gsThreads: [fakeThread('s1', [startMail('start-1', '[TTA] TTA-26-03488 ㈜위해관리연구소, GS시험 시작 안내')])],
+  const ss = F.makeSpreadsheet(F.COPY_ID, masterWith([{ 기업명: '㈜라마바연구소', 상태: '접수' }]));
+  progressRun(ss, { gsThreads: [fakeThread('s1', [startMail('start-1', '[TTA] TTA-26-00102 ㈜라마바연구소, GS시험 시작 안내')])],
                     llmResponse: llm({ 열갱신: [{ 열: '패치', 값: '2026-11-25' }] }) });
   const m = ss.getSheetByName('마스터');
-  assert.strictEqual(m.get(3, F.col('시험번호')), 'TTA-26-03488');
-  assert.strictEqual(m.get(3, F.col('기업명')), '㈜위해관리연구소');
+  assert.strictEqual(m.get(3, F.col('시험번호')), 'TTA-26-00102');
+  assert.strictEqual(m.get(3, F.col('기업명')), '㈜라마바연구소');
   assert.strictEqual(m.get(3, F.col('패치')), '2026-11-25', '일정 반영');
   assert.strictEqual(m.getLastRow(), 3, '새 행을 만들지 않음');
   assert.deepStrictEqual(logRows(ss.getSheetByName('처리로그')).map(r => [r.id, r.상태]), [['start-1', '완료']]);
@@ -1140,11 +1140,11 @@ test('[v1.9] 착수 행 1개가 기업명과 맞으면 그 행 시험번호 칸�
 
 test('[v1.9] 착수 행이 없으면 새 행: 시험번호·기업명(제목)·년도만, F열 수식 칸은 건드리지 않음', () => {
   const ss = F.makeSpreadsheet(F.COPY_ID, masterWith([], { formulaTo: 978 }));
-  progressRun(ss, { gsThreads: [fakeThread('s2', [startMail('start-2', '[TTA] TTA-26-02764 한호산업 ㈜, R&D 검증 시험 시작 안내')])],
+  progressRun(ss, { gsThreads: [fakeThread('s2', [startMail('start-2', '[TTA] TTA-26-00105 파하산업 ㈜, R&D 검증 시험 시작 안내')])],
                     llmResponse: llm() });
   const m = ss.getSheetByName('마스터');
-  assert.strictEqual(m.get(3, F.col('시험번호')), 'TTA-26-02764');
-  assert.strictEqual(m.get(3, F.col('기업명')), '한호산업 ㈜');
+  assert.strictEqual(m.get(3, F.col('시험번호')), 'TTA-26-00105');
+  assert.strictEqual(m.get(3, F.col('기업명')), '파하산업 ㈜');
   assert.strictEqual(m.get(3, F.col('년도')), 2026);
   assert.strictEqual(m.get(3, F.col('잔여일자')), '', '수식 칸은 쓰지 않음');
   assert.strictEqual(m.get(3, F.col('담당자')), '', '다른 칸은 비움');
@@ -1152,31 +1152,31 @@ test('[v1.9] 착수 행이 없으면 새 행: 시험번호·기업명(제목)·�
 });
 
 test('[v1.9] 기업명이 맞는 착수 행이 2개면 자동으로 하지 않고 행없음 + 할 일에 후보 행 번호', () => {
-  const ss = F.makeSpreadsheet(F.COPY_ID, masterWith([{ 기업명: '㈜위해관리연구소', 상태: '접수' }, { 기업명: '위해관리연구소', 상태: '접수' }]));
-  progressRun(ss, { gsThreads: [fakeThread('s3', [startMail('start-3', '[TTA] TTA-26-03488 ㈜위해관리연구소, GS시험 시작 안내')])],
+  const ss = F.makeSpreadsheet(F.COPY_ID, masterWith([{ 기업명: '㈜라마바연구소', 상태: '접수' }, { 기업명: '라마바연구소', 상태: '접수' }]));
+  progressRun(ss, { gsThreads: [fakeThread('s3', [startMail('start-3', '[TTA] TTA-26-00102 ㈜라마바연구소, GS시험 시작 안내')])],
                     llmResponse: llm() });
   const m = ss.getSheetByName('마스터');
   assert.strictEqual(m.get(3, F.col('시험번호')), '');
   assert.strictEqual(m.get(4, F.col('시험번호')), '');
   const t = todoRows(ss.getSheetByName('할 일'));
   assert.strictEqual(t.length, 1);
-  assert.ok(t[0].내용.includes('(후보: 3행 ㈜위해관리연구소, 4행 위해관리연구소)'), t[0].내용);
+  assert.ok(t[0].내용.includes('(후보: 3행 ㈜라마바연구소, 4행 라마바연구소)'), t[0].내용);
   assert.deepStrictEqual(logRows(ss.getSheetByName('처리로그')).map(r => r.상태), ['행없음']);
 });
 
 test('[v1.9] 시험시작 메일이 아닌 행없음 메일: 기업명이 제목에 든 행을 할 일에 후보로만 표시, 번호는 채우지 않음', () => {
-  const rows = [{ 시험번호: 'TTA-26-00777', 상태: '진행', 기업명: '워시뱅크' }];
+  const rows = [{ 시험번호: 'TTA-26-00777', 상태: '진행', 기업명: '서어저뱅크' }];
   const ss = F.makeSpreadsheet(F.COPY_ID, masterWith(rows));
-  const mail = startMail('w-1', '[TTA] TTA-26-03160 워시뱅크 V&V 자료 송부드립니다.', { from: '워시 <w@washbank.example>', body: '자료 보냅니다.\n' });
+  const mail = startMail('w-1', '[TTA] TTA-26-00108 서어저뱅크 V&V 자료 송부드립니다.', { from: '서어저 <w@seojeo.example>', body: '자료 보냅니다.\n' });
   progressRun(ss, { gsThreads: [fakeThread('w1', [mail])], llmResponse: llm() });
   const t = todoRows(ss.getSheetByName('할 일'));
-  assert.ok(t.length === 1 && t[0].내용.includes('(후보: 3행 워시뱅크)'), t[0] && t[0].내용);
+  assert.ok(t.length === 1 && t[0].내용.includes('(후보: 3행 서어저뱅크)'), t[0] && t[0].내용);
   assert.strictEqual(ss.getSheetByName('마스터').get(3, F.col('시험번호')), 'TTA-26-00777', '번호를 바꾸지 않음');
 });
 
 test('[v1.9] 제목에 기업명이 없으면 후보 없이 행없음 할 일', () => {
-  const ss = F.makeSpreadsheet(F.COPY_ID, masterWith([{ 시험번호: 'TTA-26-00777', 상태: '진행', 기업명: '워시뱅크' }]));
-  const mail = startMail('w-2', '[GS] TTA-26-03160 문의드립니다', { from: '누군가 <a@b.example>', body: '문의드립니다.\n' });
+  const ss = F.makeSpreadsheet(F.COPY_ID, masterWith([{ 시험번호: 'TTA-26-00777', 상태: '진행', 기업명: '서어저뱅크' }]));
+  const mail = startMail('w-2', '[GS] TTA-26-00108 문의드립니다', { from: '누군가 <a@b.example>', body: '문의드립니다.\n' });
   progressRun(ss, { gsThreads: [fakeThread('w2', [mail])], llmResponse: llm() });
   const t = todoRows(ss.getSheetByName('할 일'));
   assert.strictEqual(t.length, 1);
@@ -1257,6 +1257,312 @@ test('[계약] contract.json 이 코드와 같음', () => {
   // 줄바꿈만 다른 경우(Windows autocrlf 로 받은 CRLF 파일)는 같은 것으로 봅니다
   const actual = require('fs').readFileSync(OUT_PATH, 'utf8').replace(/\r\n/g, '\n');
   assert.ok(actual === expected, 'contract.json 이 코드와 다릅니다. node Flow/tests/export-contract.js 로 다시 만드세요');
+});
+
+// =========================================================================
+// 3단계 v2.0: 일정을 문장에서 읽기 · 누락 알림 · 접속 정보 가림
+// =========================================================================
+const SCHED_0101 = { 시험시작일: '2026-12-16', '1차결함': '2026-12-22', '2차결함': '2026-12-28', 패치: '2026-12-30', 시험종료일: '2027-01-05' };
+const readSchedule = (body, over) => {
+  const m = Object.assign({}, F.REAL_MAIL.notice0101, over);
+  const r = loadFlow().parseScheduleDates(body === undefined ? m.body : body, new Date(m.date), m.subject);
+  return JSON.parse(JSON.stringify(r));
+};
+const datesOf = r => Object.assign({}, ...r.dates.map(d => ({ [d.colName]: d.value })));
+const row0101 = over => Object.assign({ 시험번호: 'TTA-26-00101', 상태: '진행', 시험시작일: F.kstDate('2026-12-16') }, over || {});
+const run0101 = ({ body, llmResponse, row, from, subject }) => {
+  const mail = Object.assign({}, F.REAL_MAIL.notice0101, body === undefined ? {} : { body }, from ? { from } : {}, subject ? { subject } : {});
+  const s = setup({ master: F.makeMaster({ rows: [row0101(row)] }), gsThreads: [fakeThread('th', [mail])], llmResponse: llmResponse || llm() });
+  s.flow.runAll();
+  s.at = name => { const v = s.master.get(3, F.col(name)); return v ? s.flow.normalizeYmd(v) : ''; };
+  s.todos = () => todoRows(s.ss.getSheetByName('할 일'));
+  s.queues = () => queueRows(s.ss.getSheetByName('확인 큐'));
+  return s;
+};
+
+test('[v2.0] 실제 일정 안내 2건: 5개 날짜를 모두 읽고, 12월 메일의 01/05 는 다음 해', () => {
+  assert.deepStrictEqual(datesOf(readSchedule()), SCHED_0101);
+  const m = F.REAL_MAIL.notice0102;
+  assert.deepStrictEqual(datesOf(readSchedule(m.body, m)),
+    { 시험시작일: '2026-12-04', '1차결함': '2026-12-14', '2차결함': '2026-12-17', 패치: '2026-12-22', 시험종료일: '2026-12-28' });
+});
+
+test('[v2.0] 띄어쓰기·전각·기호·순서·오타가 달라도 같은 날짜로 읽음', () => {
+  const variants = {
+    '띄어쓰기 섞임': '12 / 16 ( 수 ) ~ 01/ 05(화)  13 WD 동안\n-12/22 (화):1 차 결함 리포트발송\n - 12/28(월)  :  2차결함리포트 발송\n-12 /30(수):패 치',
+    '전각 문자': '１２／１６（수）～０１／０５（화）　１３ＷＤ 동안\n・１２／２２（화）：１차 결함리포트 발송\n・１２／２８（월）：２차 결함리포트 발송\n・１２／３０（수）：패치',
+    '월·일 표기': '시험 기간: 12월 16일(수) ~ 1월 5일(화)\n1) 12월 22일 : 1차 결함리포트\n2) 12월 28일 : 2차 결함리포트\n3) 12월 30일 : 패치',
+    '항목이 앞': '12/16~1/5 (13WD)\n1차 결함리포트 발송 - 12/22(화)\n2차 결함리포트 발송 - 12/28(월)\n패치 - 12/30(수)',
+    '번호 목록에 붙은 날짜': '12/16(수)-01/05(화) 13WD\n1.12/22(화) 1차 결함리포트\n2.12/28(월) 2차 결함리포트\n3.12/30(수) 패치',
+    '점 표기 + 요일': '12.16(수)~1.5(화) 13WD\n12.22(화) 1차 결함리포트\n12.28(월) 2차 결함리포트\n12.30(수) 패치',
+    '년도 있음': '2026-12-16 ~ 2027-01-05 13WD\n2026.12.22 1차 결함리포트\n2026.12.28 2차 결함리포트\n2026.12.30 패치',
+    "오타 '결합리포트'·보이지 않는 글자": '12/16(수)~01/05(화) 13WD\n\u200B12/22(화) : 1차 결합리포트 발송\n12/28(월) : 2차 결\u00AD함리포트 발송\n12/30(수) : 패치',
+  };
+  variants['띄어쓰기만 있고 기호 없음'] = '12/16~1/5 13WD\n12/22 1차 결함리포트\n12/28 2차 결함리포트\n12/30 패치';
+  variants['숫자 사이가 벌어짐'] = '1 2/16(수)~0 1/0 5(화) 13WD\n12/2 2(화) : 1차 결함리포트\n12/ 2 8 (월) : 2 차 결함리포트\n1 2/3 0(수) : 패치';
+  variants['한 줄에 쉼표로'] = '12/16(수)부터 ~ 01/05(화)까지 13WD 동안\n12/22(화) : 1차 결함리포트 발송, 12/28(월) : 2차 결함리포트 발송, 12/30(수) : 패치';
+  Object.keys(variants).forEach(k => assert.deepStrictEqual(datesOf(readSchedule(variants[k])), SCHED_0101, k));
+});
+
+test('[v2.0] 애매한 줄은 추측하지 않음: 날짜 2개, 회신 기한, 버전 번호, 한 줄짜리', () => {
+  const r = readSchedule('12/16(수)~01/05(화) 13WD\n1차 결함리포트 12/22 → 12/24 로 변경\n2차 결함리포트 회신은 12/29까지 부탁드립니다\n패치 버전 1.2 설치');
+  assert.deepStrictEqual(datesOf(r), { 시험시작일: '2026-12-16', 시험종료일: '2027-01-05' });
+  assert.strictEqual(r.lines.length, 3, '날짜가 있는 줄은 누락 검사용으로 남김');
+  assert.deepStrictEqual(datesOf(readSchedule('패치는 12/30(수)에 진행합니다', { subject: 'Re: 문의' })), {});
+});
+
+test('[v2.0] 건수·버전·시험과 무관한 기간은 일정으로 읽지 않음', () => {
+  const r = readSchedule('패치 v1.12/30\n1차 결함 3/4건 조치\n2차 결함 1/2건\n데이터 11/10~11/17 확인', { subject: 'Re: 문의' });
+  assert.deepStrictEqual([r.notice, r.dates.length, r.lines.length], [false, 0, 0]);
+});
+
+test('[v2.0] 표처럼 항목과 날짜가 다른 줄이면 확정하지 않고, Gemini 도 못 읽으면 할 일로 알림', () => {
+  const body = '12/16(수)~01/05(화) 13WD\n1차 결함리포트\n12/22(화)\n패치\n12/30(수)';
+  assert.deepStrictEqual(datesOf(readSchedule(body)), { 시험시작일: '2026-12-16', 시험종료일: '2027-01-05' });
+  const missed = run0101({ body });
+  assert.ok(missed.todos()[0].내용.includes('1차 결함리포트 12/22') && missed.todos()[0].내용.includes('패치 12/30'), missed.todos()[0].내용);
+  const read = run0101({ body, llmResponse: llm({ 열갱신: [{ 열: '1차결함', 값: '2026-12-22' }, { 열: '패치', 값: '2026-12-30' }] }) });
+  assert.strictEqual(read.at('1차결함'), '2026-12-22');
+  assert.strictEqual(read.todos().length, 0);
+});
+
+test('[v2.0] 요일이 틀리거나 같은 항목에 날짜가 둘이면 확정하지 않고 suspects', () => {
+  const r = readSchedule('12/16(수)~01/05(화) 13WD\n12/22(목) : 1차 결함리포트\n12/28(월) : 2차 결함리포트\n12/29(화) : 2차 결함리포트');
+  assert.deepStrictEqual(r.suspects.map(s => s.colName), ['1차결함', '2차결함']);
+  assert.ok(r.suspects[0].reason.includes('요일') && r.suspects[1].reason.includes('2026-12-28, 2026-12-29'));
+});
+
+test('[v2.0] 가나다조경 재현: Gemini 가 일정을 하나도 안 내도 4개가 시트에 들어가고 로그에 개수를 남김', () => {
+  const s = run0101({});
+  Object.keys(SCHED_0101).forEach(k => assert.strictEqual(s.at(k), SCHED_0101[k], k));
+  assert.strictEqual(s.log.get(2, 3), 'LLM: 시트 반영 완료 — 일정 4개 반영, 1개는 이미 같음 (TTA-26-00101)');
+  assert.strictEqual(s.todos().length, 0);
+});
+
+test('[v2.1] 일정 묶음에서 요일까지 맞은 날짜는 Gemini 가 다른 날짜를 내도 그대로 반영', () => {
+  const s = run0101({ llmResponse: llm({ 열갱신: [{ 열: '패치', 값: '2026-12-31' }] }) });
+  assert.strictEqual(s.at('패치'), '2026-12-30');
+  assert.strictEqual(s.queues().length, 0);
+});
+
+test('[v2.0] 요일이 없는 날짜는 Gemini 가 낸 날짜와 다르면 그 열만 확인 큐', () => {
+  const s = run0101({ body: F.REAL_MAIL.notice0101.body.replace('12/30(수)', '12/30'), llmResponse: llm({ 열갱신: [{ 열: '패치', 값: '2026-12-31' }, { 열: '1차결함', 값: '2026-12-22' }] }) });
+  assert.strictEqual(s.at('패치'), '');
+  assert.strictEqual(s.at('1차결함'), '2026-12-22');
+  const q = s.queues();
+  assert.deepStrictEqual(q.map(r => [r.열, r.제안값, r.사유]), [['패치', '2026-12-30', '메일 문장은 2026-12-30, Gemini 는 2026-12-31']]);
+});
+
+test('[v2.0] 시트에 다른 날짜가 있으면 덮어쓰지 않고 확인 큐 (일정 변경)', () => {
+  const s = run0101({ row: { 패치: F.kstDate('2026-12-29') } });
+  assert.strictEqual(s.at('패치'), '2026-12-29');
+  assert.ok(s.queues().some(r => r.열 === '패치' && r.사유.includes('덮어쓰기 충돌')));
+});
+
+test('[v2.0] 확신도 낮음이어도 문장에서 읽은 일정은 반영, 메일 확인 할 일은 만들지 않음', () => {
+  const s = run0101({ llmResponse: llm({ 확신도: '낮음', 불확실한이유: '모호함' }) });
+  assert.strictEqual(s.at('시험종료일'), '2027-01-05');
+  assert.strictEqual(s.todos().length, 0);
+  assert.ok(s.log.get(2, 3).includes('일정 4개 반영'), s.log.get(2, 3));
+});
+
+test('[v2.0] Gemini 가 503 이어도 일정은 바로 반영하고 재시도대기, 다시 돌아도 중복 없음', () => {
+  const s = run0101({ llmResponse: { __status: 503 } });
+  assert.strictEqual(s.log.get(2, 4), '재시도대기', s.log.get(2, 3));
+  assert.strictEqual(s.at('패치'), '2026-12-30');
+  s.flow.runAll();
+  s.flow.runAll();
+  assert.strictEqual(s.log.get(2, 4), '포기');
+  assert.strictEqual(s.queues().length + s.todos().length, 0);
+});
+
+test('[v2.0] 규칙도 Gemini 도 못 읽은 일정 줄은 할 일에 그 줄을 남김', () => {
+  const s = run0101({ body: '12/16(수)~01/05(화) 13WD 동안\n- 12/22, 12/23 중 하루 : 1차 결함리포트 발송\n- 12/30(수) : 패치' });
+  assert.strictEqual(s.at('1차결함'), '');
+  assert.strictEqual(s.at('패치'), '2026-12-30');
+  const t = s.todos();
+  assert.strictEqual(t.length, 1);
+  assert.ok(t[0].내용.startsWith('일정 확인:') && t[0].내용.includes('12/23 중 하루'), t[0].내용);
+  assert.ok(s.log.get(2, 3).includes('못 읽은 일정 1건'), s.log.get(2, 3));
+});
+
+test('[v2.0] 제목은 일정 안내인데 날짜를 하나도 못 읽으면 할 일로 알림', () => {
+  const s = run0101({ body: '일정은 첨부한 표를 참고해 주시기 바랍니다.' });
+  assert.strictEqual(s.todos().length, 1);
+  assert.ok(s.todos()[0].내용.startsWith('일정 확인:'));
+});
+
+test('[v2.0] 업체가 보낸 일정은 바로 반영하지 않고 누락 검사에만 씀', () => {
+  const s = run0101({ from: '김고객 <customer1@vendor1.example>', subject: 'Re: [TTA] TTA-26-00101 가나다조경 주식회사, GS시험 일정 안내' });
+  assert.strictEqual(s.at('패치'), '');
+  assert.ok(s.todos().some(t => t.내용.startsWith('일정 확인:')));
+});
+
+test('[v2.0] 시험 시작 안내 문장: "12월 15일(화)부터 총 13일 동안" → 시험시작일', () => {
+  const r = readSchedule('귀사가 신청하신 GS시험이 12월 15일(화)부터 총 13일 동안 진행될 예정입니다.', { date: '2026-11-24T09:30:00+09:00' });
+  assert.deepStrictEqual(datesOf(r), { 시험시작일: '2026-12-15' });
+});
+
+test('[v2.0] 접속 정보 가림: 비밀번호·계정·코드·링크 토큰을 지우고 일정은 남김', () => {
+  const flow = loadFlow();
+  const secrets = ['Fake1!aa', 'Fake2#bb', 'Fake3$cc', 'fakeuser', 'LIC-FAKE-0001', 'tok3nvalue', 'Fake4%dd', 'Fake5&ee'];
+  const body = ['서버 id : root / fakeuser', '서버 pw : Fake1!aa', '임시 계정 비밀번호 Fake2#bb', '<접속 계정: ID fakeuser / PW Fake3$cc>',
+    '회원가입 시험용 라이선스 코드 LIC-FAKE-0001', '시험 URL https://test.example/?share=tok3nvalue', '비밀번호:', 'Fake4%dd', 'ID/PW: fakeuser / Fake5&ee',
+    '- 12/30(수) : 패치', '비밀번호 변경 부탁드립니다.', '계정 정보는 12/4까지 전달 부탁드립니다.'].join('\r\n');
+  const masked = flow.maskSensitiveData(body);
+  secrets.forEach(s => assert.ok(!masked.includes(s), `${s} 가 남음:\n${masked}`));
+  ['- 12/30(수) : 패치', '비밀번호 변경 부탁드립니다.', '계정 정보는 12/4까지 전달', 'https://test.example/'].forEach(s => assert.ok(masked.includes(s), `${s} 가 없어짐:\n${masked}`));
+});
+
+test('[v2.0] 담당자: 이스케이프된 따옴표 이름의 \\ 를 지움', () => {
+  const r = loadFlow().parseBasicInfo('RE: [TTA] TTA-26-00107 ㈜러머버아이티, 회신', '"\\"김담당\\"" <a@x.example>', '김담당 책임', 'TTA-26-00107');
+  assert.strictEqual(r['담당자'], '김담당 책임\na@x.example');
+});
+
+// =========================================================================
+// 3단계 v2.1: 단계별 메일(일정 → 1차 → 2차 → 패치)로 바뀌는 일정. 실제 메일 형식
+// =========================================================================
+// 같은 시트에 메일을 한 통씩(또는 여러 통) 차례로 받는 상황. 시트·처리로그·일정이력이 이어집니다
+const flowOf = (testNumber, row) => {
+  const master = F.makeMaster({ rows: [Object.assign({ 시험번호: testNumber, 상태: '진행' }, row || {})] });
+  const ss = F.makeSpreadsheet(F.COPY_ID, master);
+  const o = { ss, master, reply: llm(), all: [] };
+  o.receive = (...mails) => {
+    o.all = mails.map(m => fakeThread('th-' + m.id, [m])).concat(o.all);   // GS 라벨은 최근 스레드가 먼저
+    o.flow = loadFlow({ props: { GEMINI_API_KEY: 'k', SPREADSHEET_ID: F.COPY_ID }, spreadsheets: { [F.COPY_ID]: ss }, gsThreads: o.all, llmResponse: o.reply });
+    o.flow.runAll();
+    return o;
+  };
+  o.dates = () => Object.fromEntries(['시험시작일', '1차결함', '2차결함', '3차결함', '패치', '시험종료일']
+    .map(c => [c, master.get(3, F.col(c))]).filter(([, v]) => v).map(([c, v]) => [c, o.flow.normalizeYmd(v)]));
+  o.type = (c, v) => master.set(3, F.col(c), F.kstDate(v));
+  o.queues = () => queueRows(ss.getSheetByName('확인 큐'));
+  o.todos = () => todoRows(ss.getSheetByName('할 일')).map(t => t.내용);
+  o.history = () => ss.getSheetByName('일정이력').data.slice(1).filter(r => r[1]).map(r => ({ 열: r[2], 이전: r[3], 새: r[4], 구분: r[5] }));
+  o.log = id => logRows(ss.getSheetByName('처리로그')).filter(r => r.id === id).pop();
+  return o;
+};
+const M = F.REAL_MAIL;
+const later = (mail, id, date, from, to) => Object.assign({}, mail, { id, date, body: mail.body.replace(from, to) });
+
+test('[v2.1] 00101 실제 흐름: 시작 → 일정 → 1차 송부. 시작일 변경 반영, 방화벽 문장의 12/23 은 패치로 읽지 않음', () => {
+  const o = flowOf('TTA-26-00101').receive(M.start0101);
+  assert.deepStrictEqual(o.dates(), { 시험시작일: '2026-12-15' });
+  o.receive(M.notice0101);
+  assert.deepStrictEqual(o.dates(), SCHED_0101, '시작일 12/15 → 12/16');
+  o.receive(M.first0101);
+  assert.deepStrictEqual(o.dates(), SCHED_0101);
+  assert.deepStrictEqual([o.queues().length, o.todos().length], [0, 0]);
+  assert.ok(o.history().some(h => h.열 === '1차결함' && h.구분 === '발송' && h.새 === '2026-12-22'));
+});
+
+test('[v2.1] 1차 메일에서 2차·패치가 바뀌면 시트를 새 예정으로 바꾸고 이전 값을 이력에 남김', () => {
+  const o = flowOf('TTA-26-00101').receive(M.notice0101);
+  const moved = Object.assign({}, M.first0101, { date: '2026-12-23T16:00:00+09:00',
+    body: M.first0101.body.replace('12/28(월)', '12/29(화)').replace('12/30(수)', '12/31(목)') });
+  o.receive(moved);
+  assert.deepStrictEqual(o.dates(), Object.assign({}, SCHED_0101, { '1차결함': '2026-12-23', '2차결함': '2026-12-29', 패치: '2026-12-31' }));
+  assert.strictEqual(o.queues().length, 0);
+  assert.ok(o.history().some(h => h.열 === '패치' && h.이전 === '2026-12-30' && h.새 === '2026-12-31'));
+});
+
+test('[v2.1] 2차 메일처럼 패치 한 줄만 있어도 읽음', () => {
+  const r = readSchedule(M.second0103.body, M.second0103);
+  assert.deepStrictEqual(datesOf(r), { '2차결함': '2026-11-25', 패치: '2026-11-30' });
+});
+
+test('[v2.1] 00102 실제 흐름: "12/22 또는 12/23" 은 시트를 두고 할 일로, 업체가 고른 날은 확인 큐로', () => {
+  const o = flowOf('TTA-26-00102').receive(M.notice0102).receive(M.first0102).receive(M.second0102);
+  assert.strictEqual(o.dates().패치, '2026-12-22', '정해지기 전에는 그대로');
+  assert.strictEqual(o.dates()['2차결함'], '2026-12-18', '예정 12/17 → 실제 발송일');
+  assert.deepStrictEqual(o.todos(), [`패치 날짜 확정 필요: 2026-12-22 또는 2026-12-23 — '${M.second0102.subject}' 메일`]);
+  o.reply = llm({ 열갱신: [{ 열: '패치', 값: '2026-12-23' }] });
+  o.receive(M.patchReply0102);
+  assert.deepStrictEqual(o.queues().map(q => [q.열, q.제안값]), [['패치', '2026-12-23']]);
+});
+
+test('[v2.1] 업체의 패치일 회신을 Gemini 가 놓치면 할 일로 알림', () => {
+  const o = flowOf('TTA-26-00102').receive(M.notice0102).receive(M.patchReply0102);
+  assert.ok(o.todos().some(t => t.startsWith('일정 확인:') && t.includes('12월 23일')), o.todos().join());
+});
+
+test('[v2.1] 00103 실제 흐름: 3차까지 있는 일정, 같은 회차를 두 번 보내면 처음 발송일을 지키고 확인 큐', () => {
+  const o = flowOf('TTA-26-00103').receive(M.first0103);
+  assert.deepStrictEqual(o.dates(), { '1차결함': '2026-11-24', '2차결함': '2026-11-25', '3차결함': '2026-11-26', 패치: '2026-11-30' });
+  o.receive(M.second0103).receive(M.again0103);
+  assert.strictEqual(o.dates()['2차결함'], '2026-11-25');
+  assert.deepStrictEqual(o.queues().map(q => [q.열, q.제안값]), [['2차결함', '2026-11-26']]);
+});
+
+test('[v2.1] 00104 실제 흐름: Re: 메일로 알린 일정 변경도 반영', () => {
+  const o = flowOf('TTA-26-00104').receive(M.first0104).receive(M.changed0104);
+  assert.deepStrictEqual(o.dates(), { '1차결함': '2026-10-07', '2차결함': '2026-10-16', 패치: '2026-10-23' });
+  assert.ok(o.todos()[0].startsWith('2차결함 날짜 확정 필요: 2026-10-19 또는 2026-10-20'));
+});
+
+test('[v2.1] 다른 시험원 형식: "결함리포트 발송: (1차) 4/13(월), (2차) 4/16(목)", 패치 가능 기간은 확정하지 않음', () => {
+  const r = readSchedule(M.april.body, M.april);
+  assert.deepStrictEqual(datesOf(r), { 시험시작일: '2026-04-08', '1차결함': '2026-04-13', '2차결함': '2026-04-16', 시험종료일: '2026-04-24' });
+  assert.ok(r.lines.some(l => l.text.includes('패치 가능 기간')));
+});
+
+test('[v2.1] 여러 통을 한 번에, 최근 메일부터 읽어도 결과가 같음 (옛 메일이 새 일정을 되돌리지 않음)', () => {
+  const moved = later(M.first0101, 'real-0101-1b', '2026-12-22T16:37:00+09:00', '12/30(수)', '12/31(목)');
+  const oneByOne = flowOf('TTA-26-00101').receive(M.start0101).receive(M.notice0101).receive(moved);
+  const atOnce = flowOf('TTA-26-00101').receive(moved, M.notice0101, M.start0101);
+  assert.strictEqual(oneByOne.dates().패치, '2026-12-31');
+  assert.deepStrictEqual(atOnce.dates(), oneByOne.dates());
+  assert.strictEqual(atOnce.queues().length, 0);
+});
+
+test('[v2.1] 사람이 고친 값은 덮어쓰지 않고 확인 큐. 적용하면 그다음 변경은 바로 반영', () => {
+  const o = flowOf('TTA-26-00101').receive(M.notice0101);
+  o.type('패치', '2027-01-04');
+  o.receive(M.first0101);
+  assert.strictEqual(o.dates().패치, '2027-01-04');
+  const q = o.queues();
+  assert.deepStrictEqual(q.map(r => [r.열, r.제안값]), [['패치', '2026-12-30']]);
+  assert.ok(q[0].사유.includes('사람이 고친 값'), q[0].사유);
+  o.ss.getSheetByName('확인 큐').set(2, 11, '적용');
+  const second = { id: 's2', subject: '[TTA] TTA-26-00101 가나다조경 주식회사, 2차 결함리포트 송부', from: M.first0101.from, date: '2026-12-28T17:00:00+09:00',
+    body: '2차 결함리포트를 송부드립니다.\n[시험일정(예정)]\n- 12/31(목) : 패치\n- 이후~ : 회귀 시험' };
+  o.receive(second);
+  assert.strictEqual(o.dates().패치, '2026-12-31');
+  assert.strictEqual(o.queues().length, 1, '새 확인 큐 없음');
+});
+
+test('[v2.1] 손으로 미리 적은 값이 메일과 같으면 그 뒤 변경도 바로 반영', () => {
+  const o = flowOf('TTA-26-00101', { 패치: F.kstDate('2026-12-30') }).receive(M.notice0101);
+  o.receive(later(M.first0101, 'x1', M.first0101.date, '12/30(수)', '12/31(목)'));
+  assert.strictEqual(o.dates().패치, '2026-12-31');
+});
+
+test('[v2.1] 전달(Fwd) 메일에 든 옛 일정은 시트를 바꾸지 않음', () => {
+  const o = flowOf('TTA-26-00101').receive(M.notice0101);
+  const fwd = { id: 'fwd', subject: 'Fwd: [TTA] TTA-26-00101 가나다조경 주식회사, 1차 결함리포트 송부', from: M.first0101.from, date: '2026-12-24T10:00:00+09:00',
+    body: '참고 바랍니다.\n\n---------- Forwarded message ---------\n' + M.first0101.body.replace('12/30(수)', '12/29(화)') };
+  o.receive(fwd);
+  assert.deepStrictEqual(o.dates(), SCHED_0101);
+});
+
+test('[v2.1] 회신의 인용문에 든 옛 일정은 읽지 않음', () => {
+  const o = flowOf('TTA-26-00101').receive(M.notice0101);
+  o.receive({ id: 're', subject: 'Re: [TTA] TTA-26-00101 가나다조경 주식회사, GS시험 일정 안내', from: M.first0101.from, date: '2026-12-24T10:00:00+09:00',
+    body: '확인했습니다. 감사합니다.\n\n2026년 12월 18일 (금) 오전 9:00, 업체 <a@b.example>님이 작성:\n> [시험일정(예정)]\n> - 12/29(화) : 패치' });
+  assert.deepStrictEqual(o.dates(), SCHED_0101);
+});
+
+test('[v2.1] 제목과 본문의 회차가 다르면 확인 큐', () => {
+  const r = readSchedule('귀사의 제품에 대한 2차 결함리포트를 송부드립니다.', { subject: '[TTA] 결함리포트 송부 - 3차', date: '2026-07-15T10:00:00+09:00' });
+  assert.deepStrictEqual(r.suspects.map(s => [s.colName, s.value]), [['3차결함', '2026-07-15']]);
+});
+
+test('[v2.1] DRY_RUN 이면 일정이력 탭을 만들지도 쓰지도 않음', () => {
+  const { ss } = setup({ dry: true, master: F.makeMaster({ rows: [row0101()] }), gsThreads: [fakeThread('t', [M.notice0101])], llmResponse: llm() });
+  const flow = loadFlow({ props: { GEMINI_API_KEY: 'k', SPREADSHEET_ID: F.COPY_ID, DRY_RUN: 'true' }, spreadsheets: { [F.COPY_ID]: ss }, gsThreads: [fakeThread('t', [M.notice0101])], llmResponse: llm() });
+  flow.runAll();
+  assert.strictEqual(ss.getSheetByName('일정이력'), null);
+  assert.ok(simObjs(ss).some(r => r.탭 === '일정이력'));
 });
 
 let pass = 0, fail = 0, todoFail = 0, fixed = 0;

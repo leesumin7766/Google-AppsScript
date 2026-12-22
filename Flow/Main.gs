@@ -36,13 +36,14 @@ function runAll() {
     }
     const queueSheet = ensureQueueSheet(ss, writer.dryRun);
     const todoSheet = ensureTodoSheet(ss, writer.dryRun);
-    if (!queueSheet || !todoSheet) return;
+    const history = openScheduleHistory(ss, writer);   // v2.1: 일정이 어느 메일에서 온 값인지
+    if (!queueSheet || !todoSheet || !history) return;
 
     // B2: 사람·ATDT 가 확인 큐에서 정한 것을 먼저 반영 (onEdit 를 놓친 것 포함)
-    applyQueueDecisions(queueSheet, masterSheet, colMap, writer);
+    applyQueueDecisions(queueSheet, masterSheet, colMap, writer, ss, history);
 
     Logger.log('🚀 [진행 메일(GS 라벨) 처리] 시작');
-    processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colMap, headers, logState, writer, deadline);
+    processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colMap, headers, logState, writer, deadline, history);
   });
 }
 

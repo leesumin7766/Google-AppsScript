@@ -1,6 +1,6 @@
 // GS 라벨 진행 메일 처리 로직 (시험번호 매칭, LLM 일정 추출, 시트 갱신, 확인 큐, 할 일)
 // logState: getLogState() 결과. '재시도대기'·'행없음' 인 메일만 다시 처리합니다.
-function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colMap, headers, logState, writer, deadline) {
+function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colMap, headers, logState, writer, deadline, history) {
   const label = GmailApp.getUserLabelByName(CONFIG.LABEL_NAME);
   if (!label) {
     Logger.log(`⚠️ 알림: '${CONFIG.LABEL_NAME}' 라벨이 존재하지 않습니다.`);
@@ -183,6 +183,41 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
       const maskedBody = maskSensitiveData(cleanBody);
       const currentRowData = getRowDataAsObject(masterSheet, rowIndex, headers, writer);
 
+      // v2.0: 일정 안내는 문장에서 먼저 읽습니다. 바로 반영하는 것은 내부(TTA) 메일뿐이고, 업체 메일은 누락 검사에만 씁니다
+      const schedule = parseScheduleDates(cleanBody, date, subject);
+      // v2.1: 전달(Fwd) 메일의 본문은 옛 일정일 수 있어 바로 반영하지 않습니다
+      const trusted = isInternal && !isForwardedMail(subject, cleanBody) ? schedule : null;
+      if (!isInternal && !schedule.notice && schedule.promises.length) {   // 업체가 정한 패치일 한 줄도 빠지면 알림
+        schedule.notice = true;
+        schedule.lines = schedule.promises;
+      }
+      const checkOpts = { history: history.of(testNumber), mailAt: Math.floor(date.getTime() / 1000) * 1000 };
+      const remember = (colName, value, kind) => history.record({ testNumber, colName, before: currentRowData[colName], value, kind,
+                                                                  mailDate: date, msgId, subject });
+      const applyUpdates = updates => updates.forEach(u => {
+        writer.setCell(masterSheet, rowIndex, colMap[u.colName], u.value,
+                       { msgId: msgId, testNumber: testNumber, colName: u.colName, reason: u.reason });
+        if (LLM_DATE_COLUMNS.includes(u.colName)) remember(u.colName, u.value, u.kind || 'Gemini');
+      });
+      // "12/22 또는 12/23 : 패치" 처럼 정해지지 않은 일정 → 할 일 (시트의 값은 그대로)
+      const reportUndecided = () => {
+        const items = (trusted ? trusted.undecided : []).filter(u => !(checkOpts.history[u.colName] && checkOpts.history[u.colName].at > checkOpts.mailAt));
+        buildTodoRows(items.map(u => ({ 내용: `${u.colName} 날짜 확정 필요: ${u.values.join(' 또는 ')} — '${subject}' 메일`, 기한: u.values[0] })),
+                      testNumber, msgId, nowText(), todoKeys)
+          .forEach(row => writer.appendRow(todoSheet, row, { msgId: msgId, testNumber: testNumber, reason: '할 일 추가: 정해지지 않은 일정' }));
+        return items.length;
+      };
+      // 아무도 못 읽은 일정 줄은 할 일로 알립니다 (조용히 빠지지 않게). 반환: 못 읽은 줄 수
+      const reportUnread = check => {
+        const unread = findUnreadSchedule(schedule, check, currentRowData);
+        if (!unread.length) return 0;
+        const quoted = unread.filter(Boolean).map(t => `"${maskSensitiveData(t).slice(0, 80)}"`).join(', ');
+        buildTodoRows([{ 내용: `일정 확인: '${subject}' 메일의 일정을 읽지 못함${quoted ? ' — ' + quoted : ''}`, 기한: null }],
+                      testNumber, msgId, nowText(), todoKeys)
+          .forEach(row => writer.appendRow(todoSheet, row, { msgId: msgId, testNumber: testNumber, reason: '할 일 추가: 못 읽은 일정' }));
+        return unread.length;
+      };
+
       // 실환경(2026-11-07): Gemini 한 번이 몇 분 걸릴 수 있어, 남은 시간이 적으면 부르지 않고 다음 실행으로 넘깁니다(처리로그 없음)
       if (deadline && deadline.remainingMs && deadline.remainingMs() < CONFIG.LLM_MIN_REMAINING_MS) {
         Logger.log('⏱️ 남은 실행 시간이 적어 LLM 호출을 다음 실행으로 미룹니다.');
@@ -199,7 +234,17 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
           break threadLoop;
         }
         const giveUp = res.kind === 'blocked' || attempts >= CONFIG.LLM_MAX_ATTEMPTS;
-        writer.log(logSheet, msgId, date, `LLM 실패(${res.kind}): ${res.message} — ${attempts}/${CONFIG.LLM_MAX_ATTEMPTS} (${testNumber})`, testNumber,
+        // v2.0: Gemini 가 실패해도 문장에서 읽은 일정은 반영합니다. 확인 큐·못 읽은 일정 알림은 중복되지 않게 포기할 때 한 번만
+        const ruleCheck = checkLlmUpdates({}, currentRowData, colMap, trusted, checkOpts);
+        applyUpdates(ruleCheck.updates);
+        ruleCheck.confirmed.forEach(r => remember(r.colName, r.value, r.kind));
+        if (giveUp) {
+          if (ruleCheck.queued.length) writeQueue(testNumber, ruleCheck.queued, '');
+          reportUnread(ruleCheck);
+          reportUndecided();
+        }
+        const byRule = ruleCheck.updates.length ? `, 일정 ${ruleCheck.updates.length}개는 문장에서 읽어 반영` : '';
+        writer.log(logSheet, msgId, date, `LLM 실패(${res.kind}): ${res.message} — ${attempts}/${CONFIG.LLM_MAX_ATTEMPTS}${byRule} (${testNumber})`, testNumber,
                    { status: giveUp ? LOG_STATUS.GIVE_UP : LOG_STATUS.RETRY, attempts: attempts, row: logRow });
         continue;
       }
@@ -208,38 +253,44 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
       writer.note({ msgId: msgId, testNumber: testNumber, reason: 'LLM 응답 원문 (검토용)' }, 'LLM', JSON.stringify(llmResult));
 
       // C2·C3·A1·A8: 허용 열·상태 허용값·날짜 형식·같은 날짜·덮어쓰기 충돌·날짜 순서를 코드로 검사
-      const check = checkLlmUpdates(llmResult, currentRowData, colMap);
+      const check = checkLlmUpdates(llmResult, currentRowData, colMap, trusted, checkOpts);
+      check.confirmed.forEach(r => remember(r.colName, r.value, r.kind));
       check.ignored.forEach(i => {
         Logger.log(`LLM 제안 무시 (${testNumber}) [${i.colName}] ${i.value}: ${i.reason}`);
         writer.note({ msgId: msgId, testNumber: testNumber, reason: `LLM 제안 무시: ${i.reason}` }, CONFIG.MASTER_SHEET_NAME,
                     `[${i.colName}] ${i.value}`);
       });
 
-      // 확신도가 낮으면 마스터에는 아무것도 반영하지 않고, 바꿀 값은 확인 큐로 보냅니다 (원칙 1)
+      const unreadCount = reportUnread(check);
+      const undecidedCount = reportUndecided();
+      const unreadText = (check.stale ? `, 옛 일정 ${check.stale}개 건너뜀` : '') + (unreadCount ? `, 못 읽은 일정 ${unreadCount}건 → 할 일` : '') +
+        (undecidedCount ? `, 미정 일정 ${undecidedCount}건 → 할 일` : '');
+
+      // 확신도가 낮으면 LLM 이 낸 값은 반영하지 않고 확인 큐로 보냅니다 (원칙 1). 문장에서 읽은 일정(rule)은 반영합니다 (v2.0)
       // 2026-11-09: 할 일은 마스터 변경이 아니므로 확신도와 관계없이 넣습니다. 바꿀 값이 없으면 확인 큐 행을 만들지 않고
       //             (결정할 것이 없음) 할 일이 하나도 없을 때 '메일 확인' 할 일을 넣어 사람이 알게 합니다
       if (llmResult.확신도 === "낮음") {
         const why = `확신도 낮음: ${llmResult.불확실한이유}`;
-        const items = check.updates.map(u => ({ colName: u.colName, current: currentRowData[u.colName], value: u.value, reason: why }))
+        const ruled = check.updates.filter(u => u.rule);
+        applyUpdates(ruled);
+        const items = check.updates.filter(u => !u.rule).map(u => ({ colName: u.colName, current: currentRowData[u.colName], value: u.value, reason: why }))
           .concat(check.queued.map(q => Object.assign({}, q, { reason: `${why} / ${q.reason}` })));
         if (items.length) writeQueue(testNumber, items, llmResult, why);
         let todoRows = buildTodoRows(llmResult.할일, testNumber, msgId, nowText(), todoKeys);
-        if (!items.length && !todoRows.length) {
+        if (!items.length && !todoRows.length && !ruled.length && !unreadCount && !undecidedCount) {
           const about = llmResult.요약 ? String(llmResult.요약).trim() : `'${subject}' 메일`;
           todoRows = buildTodoRows([{ 내용: `메일 확인: ${about} (${why})`, 기한: null }], testNumber, msgId, nowText(), todoKeys);
         }
         todoRows.forEach(row => writer.appendRow(todoSheet, row, { msgId: msgId, testNumber: testNumber, reason: '할 일 추가' }));
-        const done = items.length ? `확인 큐 ${items.length}건` : '바꿀 값 없음';
+        const done = (ruled.length ? `일정 ${ruled.length}개 반영, ` : '') + (items.length ? `확인 큐 ${items.length}건` : '바꿀 값 없음') + unreadText;
         writer.log(logSheet, msgId, date, `LLM: 확신도 낮음 → ${done}, 할 일 ${todoRows.length}건 (${testNumber})`, testNumber,
                    { status: items.length ? LOG_STATUS.QUEUED : LOG_STATUS.DONE, attempts: attempts, row: logRow });
         continue;
       }
 
       // A1: 충돌이 없는 열은 반영하고, 충돌한 열만 확인 큐로 보냅니다
-      for (const u of check.updates) {
-        writer.setCell(masterSheet, rowIndex, colMap[u.colName], u.value,
-                       { msgId: msgId, testNumber: testNumber, colName: u.colName, reason: u.reason });
-      }
+      applyUpdates(check.updates);
+      const dateCount = check.updates.filter(u => u.colName !== '상태').length;
 
       // 진행상황 추가 기입
       if (llmResult.요약 && colMap['진행상황']) {
@@ -256,10 +307,10 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
 
       if (check.queued.length > 0) {
         writeQueue(testNumber, check.queued, llmResult);
-        writer.log(logSheet, msgId, date, `LLM: ${check.updates.length}개 열 반영, ${check.queued.length}개 열 확인 큐 (${testNumber})`, testNumber,
+        writer.log(logSheet, msgId, date, `LLM: ${check.updates.length}개 열 반영, ${check.queued.length}개 열 확인 큐${unreadText} (${testNumber})`, testNumber,
                    { status: LOG_STATUS.QUEUED, attempts: attempts, row: logRow });
       } else {
-        writer.log(logSheet, msgId, date, `LLM: 시트 반영 완료 (${testNumber})`, testNumber,
+        writer.log(logSheet, msgId, date, `LLM: 시트 반영 완료 — 일정 ${dateCount}개 반영${check.same ? `, ${check.same}개는 이미 같음` : ''}${unreadText} (${testNumber})`, testNumber,
                    { status: LOG_STATUS.DONE, attempts: attempts, row: logRow });
       }
     }

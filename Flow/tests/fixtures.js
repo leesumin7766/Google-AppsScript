@@ -4,7 +4,9 @@
 // 마스터 헤더: 실제 시트 1행 (A~AO, 2026-11-06 받음).
 const { FakeSheet, FakeSpreadsheet } = require('./harness');
 
-const LIVE_ID = '1LSISjIp3SVuU_bt7GGJrIylnVDn9J-TVhM5Fi4P38Ng'; // Config.gs 의 실제 시트 ID
+const CONFIG_SRC = require('fs').readFileSync(require('path').join(__dirname, '..', 'Config.gs'), 'utf8');
+const LIVE_ID = CONFIG_SRC.match(/SPREADSHEET_ID: '([^']+)'/)[1]; // Config.gs 의 값을 그대로 씀
+const MY_EMAIL = CONFIG_SRC.match(/MY_EMAIL: '([^']+)'/)[1];
 const COPY_ID = 'COPY-SHEET-ID';
 
 const MASTER_HEADERS = [
@@ -42,8 +44,8 @@ function exampleRow() {
   const set = (k, v) => { r[col(k) - 1] = v; };
   set('구분', 'GS'); set('년도', 2026); set('번호', '예시'); set('시험번호', 'TTA-00-00000'); set('잔여일자', 55);
   set('기업명', '주식회사 홍길동'); set('제품명', '홍길동 솔루션 v1.0');
-  set('담당자', '김고객 팀장(개발본부)\nkim@honggildong.com\n***-****-****');
-  set('상담자', '이수민'); set('시험원', '홍길동'); set('WD', 50);
+  set('담당자', '김고객 팀장(개발본부)\nkim@honggildong.example\n***-****-****');
+  set('상담자', '김시험'); set('시험원', '홍길동'); set('WD', 50);
   set('시험안내일', kstDate('2026-10-30')); set('시험시작일', kstDate('2026-11-08')); set('시험종료일', kstDate('2026-12-31'));
   set('설치일', kstDate('2026-11-09')); set('1차결함', kstDate('2026-11-26')); set('2차결함', kstDate('2026-12-10')); set('패치', kstDate('2026-12-22'));
   return r;
@@ -95,16 +97,62 @@ const QUOTE_CASES = [
   { name: '본문 첫 줄 "On 11/10 …" 은 인용 아님', body: 'On 11/10 we will deliver the patch.\nThanks\n\nOn Tue, Nov 4, 2026 Kim wrote:\n> old', expected: 'On 11/10 we will deliver the patch.\nThanks' },
 ];
 
-// sampleMail/ 의 실제 메일 (D2). 본문은 getPlainBody() 처럼 CRLF 그대로입니다.
+// 실제 메일 형식 (D2). 업체명·시험번호·이름·연락처는 모두 가짜입니다. 본문은 getPlainBody() 처럼 CRLF 그대로입니다.
 const REAL_MAIL = {
   schedule: {
-    id: 'real-1', file: "sampleMail\\[TTA] TTA-26-00002 주식회사 치이카와, GS시험 일정 회신 및 결함 대응 계획.eml",
+    id: 'real-1',
     subject: "RE: [TTA] TTA-26-00002 주식회사 치이카와, GS시험 일정 회신 및 결함 대응 계획",
-    from: "­이수민 전임 상암AX센터 <hojun7766@tta.or.kr>",
-    to: "­이수민 전임 상암AX센터 <hojun7766@tta.or.kr>",
+    from: "­김시험 전임 시험센터 <tester1@tta.or.kr>",
+    to: "­김시험 전임 시험센터 <tester1@tta.or.kr>",
     date: "2026-10-30T16:56:47+09:00",
-    body: "안녕하세요. 주식회사 치이카와 개발팀 우사기 수석입니다.\r\n\r\n당사 '치이카와 보안 관제 솔루션 v2.0'의 GS인증 시험과 관련하여, 유선 협의드린 결함 리포트 발행 및 패치 일정을 다음과 같이\r\n확정하여 회신드립니다.\r\n\r\n1. 1차 결함리포트 발송일: 2026-11-27\r\n2. 2차 결함리포트 발송일: 2026-12-11\r\n3. 패치 버전 제출일: 2026-12-23\r\n4. 3차 결함리포트 발송일: 2026-12-30\r\n\r\n해당 일정에 맞추어 결함 분석 및 수정 패치 제출을 차질 없이 진행하겠습니다.\r\n감사합니다.\r\n\r\n---\r\n우사기 수석연구원 / 주식회사 치이카와\r\n연락처: 010-7777-3333\r\n이메일: usagi@chiikawa.com\r\n\r\n-------------------------------------------------------------------------\r\n-----------------------\r\n*한국정보통신기술협회(TTA)*\r\nAX·SW연구소/AX확산단/상암AX센터\r\n\r\n이수민 전임\r\n\r\n(03925) 서울시 마포구 월드컵북로 396 누리꿈스퀘어 비즈니스타워 404호\r\n\r\nMobile : 010-9540-0035                   Email : hojun7766@tta.or.kr\r\n-------------------------------------------------------------------------\r\n-----------------------\r\n",
+    body: "안녕하세요. 주식회사 치이카와 개발팀 우사기 수석입니다.\r\n\r\n당사 '치이카와 보안 관제 솔루션 v2.0'의 GS인증 시험과 관련하여, 유선 협의드린 결함 리포트 발행 및 패치 일정을 다음과 같이\r\n확정하여 회신드립니다.\r\n\r\n1. 1차 결함리포트 발송일: 2026-11-27\r\n2. 2차 결함리포트 발송일: 2026-12-11\r\n3. 패치 버전 제출일: 2026-12-23\r\n4. 3차 결함리포트 발송일: 2026-12-30\r\n\r\n해당 일정에 맞추어 결함 분석 및 수정 패치 제출을 차질 없이 진행하겠습니다.\r\n감사합니다.\r\n\r\n---\r\n우사기 수석연구원 / 주식회사 치이카와\r\n연락처: 010-3333-4444\r\n이메일: usagi@chiikawa.example\r\n\r\n-------------------------------------------------------------------------\r\n-----------------------\r\n*한국정보통신기술협회(TTA)*\r\n시험센터\r\n\r\n김시험 전임\r\n\r\n(00000) 서울시 가나구 다라로 1\r\n\r\nMobile : 010-1111-2222                   Email : tester1@tta.or.kr\r\n-------------------------------------------------------------------------\r\n-----------------------\r\n",
   },
 };
 
-module.exports = { LIVE_ID, COPY_ID, MASTER_HEADERS, col, kstDate, makeMaster, makeSpreadsheet, MAIL, QUOTE_CASES, REAL_MAIL };
+// 일정 안내 메일 형식 (v2.0). 업체명·시험번호·이름·주소는 모두 가짜. 서명과 인용문은 뺐습니다
+REAL_MAIL.notice0101 = {
+  id: 'real-0101', subject: '[TTA] TTA-26-00101 가나다조경 주식회사, GS시험 일정 안내',
+  from: '\u00AD김시험 전임 시험센터 <tester1@tta.or.kr>', to: 'customer1@vendor1.example', date: '2026-12-17T16:29:06+09:00',
+  body: ['안녕하세요.', '한국정보통신기술협회 시험센터 김시험입니다.', '', '귀사에서 신청하신 GS시험에 대해',
+    '12/16(수)~01/05(화) 13WD 동안 진행될 예정입니다.', '시험일정은 아래와 같으니 업무에 참고하시기 바랍니다.', '',
+    '[시험일정(예정)]', '- 12/22(화) : 1차 결함리포트 발송', '- 12/28(월) : 2차 결함리포트 발송', '- 12/30(수) : 패치', '- 이후~ : 회귀 시험', '',
+    '시험 진행 정도에 따라 일정은 변경될 수 있으며, 패치는 해당일 오전 9시부터 오후 6시까지입니다.', '감사합니다.', '김시험 드림.'].join('\r\n'),
+};
+REAL_MAIL.notice0102 = {
+  id: 'real-0102', subject: '[TTA] TTA-26-00102 ㈜라마바연구소, GS시험 일정 안내',
+  from: '\u00AD이시험 책임 시험센터 <tester2@tta.or.kr>', to: 'customer2@vendor2.example', date: '2026-12-07T14:20:10+09:00',
+  body: ['안녕하세요.', '귀사에서 신청하신 GS시험에 대해', '12/04(금)~12/28(월) 16WD 동안 진행될 예정입니다.', '',
+    '[시험일정(예정)]', '- 12/14(월) : 1차 결함리포트 발송', '- 12/17(목) : 2차 결함리포트 발송', '- 12/22(화) : 패치', '- 이후~ : 회귀 시험'].join('\r\n'),
+};
+
+// 단계별 메일 (v2.1, 2026-12-22 실제 메일의 형식. 업체명·시험번호·이름·주소는 모두 가짜)
+const sentBody = (round, items, extra) => ['안녕하세요.', `귀사에서 신청하신 GS시험인증에 대하여 ${round}차\u00A0결함리포트를 송부드립니다.`, '',
+  '송부해드린\u00A0결함리포트를 검토하신 후\u00A0패치일(9시~18시)에 패치를 진행해주시기 바랍니다.', '', '[시험일정(예정)]']
+  .concat(items, ['- 이후~ : 회귀 시험', ''], extra || [], ['감사합니다.']).join('\r\n');
+const TTA_ME = '김시험 전임 시험센터 <tester1@tta.or.kr>', TTA_PL = '이시험 책임 시험센터 <tester2@tta.or.kr>';
+Object.assign(REAL_MAIL, {
+  start0101: { id: 'real-0101-0', subject: '[TTA] TTA-26-00101 가나다조경 주식회사, GS시험 시작 안내', from: TTA_PL, date: '2026-11-24T09:30:00+09:00',
+    body: '안녕하세요.\r\n귀사가 신청하신 GS시험이 12월 15일(화)부터 총 13일 동안 진행될 예정입니다.\r\n관련하여 시험 담당자 및 시험 관련 안내 드립니다.' },
+  first0101: { id: 'real-0101-1', subject: 'TTA-26-00101 ㈜가나다조경, 1차 결함리포트 송부', from: TTA_ME, date: '2026-12-22T16:37:00+09:00',
+    body: sentBody(1, ['- 12/28(월) : 2차 결함리포트 발송', '- 12/30(수) : 패치'], ['보안성 결함 패치 관련하여 12/23(수) 1일간 원격 접속을 위한 방화벽을 개방하겠습니다.']) },
+  first0102: { id: 'real-0102-1', subject: '[TTA] TTA-26-00102 ㈜라마바연구소, 1차 결함리포트 송부', from: TTA_PL, date: '2026-12-14T17:52:00+09:00',
+    body: sentBody(1, ['- 12/17(목) : 2차 결함리포트 발송', '- 12/22(화) : 패치']) },
+  second0102: { id: 'real-0102-2', subject: '[TTA] TTA-26-00102 ㈜라마바연구소, 2차 결함리포트 송부', from: TTA_PL, date: '2026-12-18T17:30:00+09:00',
+    body: sentBody(2, ['- 12/22(화) 또는 12/23(수): 패치']) },
+  patchReply0102: { id: 'real-0102-3', subject: 'RE: [TTA] TTA-26-00102 ㈜라마바연구소, 2차 결함리포트 송부', from: '라마바연구소 <customer2@vendor2.example>', date: '2026-12-21T09:27:00+09:00',
+    body: '보내주신 2차 결함리포트 확인했습니다. 패치는 12월 23일(수) 오전 9시부터 오후 6시 사이에 진행하겠습니다.' },
+  first0103: { id: 'real-0103-1', subject: '[TTA] TTA-26-00103 (주)사아자아이티, 1차 결함리포트 송부', from: TTA_ME, date: '2026-11-24T17:02:00+09:00',
+    body: sentBody(1, ['- 11/25(수) : 2차 결함리포트', '- 11/26(목) : 3차 결함리포트', '- 11/30(월) : 패치']) },
+  second0103: { id: 'real-0103-2', subject: '[TTA] TTA-26-00103 (주)사아자아이티, 2차 결함리포트 송부', from: TTA_ME, date: '2026-11-25T17:00:00+09:00',
+    body: sentBody(2, ['- 11/30(월) : 패치']) },
+  again0103: { id: 'real-0103-3', subject: '[TTA] TTA-26-00103 (주)사아자아이티, 2차 결함리포트 송부', from: TTA_ME, date: '2026-11-26T16:07:00+09:00',
+    body: sentBody(2, ['- 11/30(월) : 패치']) },
+  changed0104: { id: 'real-0104-c', subject: 'Re: [TTA] TTA-26-00104 ㈜ 차카타소프트, 1차 결함리포트 송부', from: TTA_PL, date: '2026-10-16T11:11:00+09:00',
+    body: '현재 기능 확인 진행 중이라 결함 리포트 발송 및 패치 일정을 조정하고자 합니다.\r\n변경된 전체적인 시험 일정(예정)은 아래 내용을 참고 부탁드립니다.\r\n\r\n[시험일정(예정)]\r\n- 10/19(월) 또는 10/20(화) : 2차 결함리포트 발송\r\n- 10/23(금) : 패치\r\n- 이후~ : 회귀 시험' },
+  first0104: { id: 'real-0104-1', subject: '[TTA] TTA-26-00104 ㈜ 차카타소프트, 1차 결함리포트 송부', from: TTA_PL, date: '2026-10-07T17:37:00+09:00',
+    body: sentBody(1, ['- 10/16(금) : 2차 결함리포트 발송', '- 10/21(수) : 패치']) },
+  april: { id: 'real-april', subject: '[TTA] GS인증 일정 안내 및 희망 패치일 문의', from: '박시험 전임 <tester3@tta.or.kr>', date: '2026-04-08T15:32:00+09:00',
+    body: '아래와 같이 예상 시험일정을 안내드리오니 업무에 참고하시기 바랍니다.\r\n시험기간: 2026/4/8 ~ 2026/4/24, 총 13WD\r\n결함리포트 발송: (1차) 4/13(월), (2차) 4/16(목) [상황에 따라 변동가능]\r\n원활한 회귀시험 진행을 위해 시험종료 4일 전까지만(패치 가능 기간: 4/20, 4/21 중 하루) 패치를 받고 있습니다.' },
+});
+
+module.exports = { LIVE_ID, MY_EMAIL, COPY_ID, MASTER_HEADERS, col, kstDate, makeMaster, makeSpreadsheet, MAIL, QUOTE_CASES, REAL_MAIL };

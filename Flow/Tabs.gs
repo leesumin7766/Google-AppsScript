@@ -3,6 +3,7 @@ const QUEUE_HEADERS = ['ID', '생성시각', '시험번호', '메시지ID', '메
 const QUEUE_DECISIONS = ['대기', '적용', '무시'];
 const TODO_HEADERS = ['ID', '시험번호', '내용', '기한', '출처 메시지ID', '생성시각', '상태'];
 const TODO_STATUSES = ['신규', '반영', '무시'];
+const HISTORY_HEADERS = ['기록시각', '시험번호', '열', '이전값', '새값', '구분', '메일 날짜', '메시지ID', '메일 제목'];
 const CELL_TEXT_LIMIT = 45000; // 셀 한 칸 한도(50000자)보다 조금 작게
 
 // DRY_RUN 에서 탭이 아직 없을 때 쓰는 빈 탭 (읽기만 되고 아무것도 없음)
@@ -68,6 +69,55 @@ function ensureQueueSheet(ss, dryRun) {
 
 function ensureTodoSheet(ss, dryRun) {
   return ensureTabWithHeaders(ss, CONFIG.TODO_SHEET_NAME, TODO_HEADERS, { header: '상태', values: TODO_STATUSES }, dryRun, false);
+}
+
+// ---------------------------------------------------------------------------
+// 일정이력 (v2.1): 마스터의 일정 열이 마지막으로 어느 메일에서 정해졌는지 남깁니다. 아래에 덧붙이기만 합니다.
+//   이 기록과 마스터 값이 같으면 "메일에서 온 값" → 새 메일이 바꿀 수 있음. 다르면 사람이 고친 값 → 확인 큐
+//   구분: 예정 / 발송(결함리포트를 실제로 보낸 날) / Gemini
+// 반환: { of(시험번호) → { 열: { value, at, kind } }, record(...) }, 머리글이 다르면 null
+// ---------------------------------------------------------------------------
+function openScheduleHistory(ss, writer) {
+  const sheet = ensureTabWithHeaders(ss, CONFIG.HISTORY_SHEET_NAME, HISTORY_HEADERS, null, writer.dryRun, false);
+  if (!sheet) return null;
+  const byTest = {};
+  const slot = t => (byTest[String(t).trim().toUpperCase()] = byTest[String(t).trim().toUpperCase()] || {});
+  if (!sheet.isVirtual && sheet.getLastRow() > 1) {
+    sheet.getRange(2, 1, sheet.getLastRow() - 1, HISTORY_HEADERS.length).getValues().forEach(r => {
+      const at = kstTimeMs(r[6]), value = normalizeYmd(r[4]);
+      if (!r[1] || !value || !at) return;
+      const cols = slot(r[1]);
+      if (!cols[r[2]] || at >= cols[r[2]].at) cols[r[2]] = { value, at, kind: String(r[5]) };
+    });
+  }
+  const text = d => Utilities.formatDate(d, 'Asia/Seoul', 'yyyy-MM-dd HH:mm:ss');
+  return {
+    of: testNumber => slot(testNumber),
+    // e: { testNumber, colName, before, value, kind, mailDate, msgId, subject }
+    record: e => {
+      const cols = slot(e.testNumber), at = Math.floor(e.mailDate.getTime() / 1000) * 1000, last = cols[e.colName];
+      if (last && last.value === e.value && last.kind === e.kind && last.at >= at) return;   // 재시도로 같은 기록이 쌓이지 않게
+      cols[e.colName] = { value: e.value, at, kind: e.kind };
+      writer.appendRow(sheet, [text(new Date()), e.testNumber, e.colName, toQueueCell(e.before), e.value, e.kind, text(e.mailDate), e.msgId, e.subject || ''],
+                       { msgId: e.msgId, testNumber: e.testNumber, reason: `일정이력: [${e.colName}] ${e.kind}` });
+    },
+  };
+}
+
+// 시트의 시각(Date 또는 'yyyy-MM-dd HH:mm:ss', 서울 시각) → ms. 읽을 수 없으면 0
+function kstTimeMs(v) {
+  if (Object.prototype.toString.call(v) === '[object Date]') return v.getTime() || 0;
+  const m = String(v || '').match(/^(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2}):(\d{2})/);
+  return m ? new Date(`${m[1]}T${m[2].padStart(2, '0')}:${m[3]}:${m[4]}+09:00`).getTime() : 0;
+}
+
+// 처리로그의 `처리 시각` 은 메일을 받은 시각입니다. 확인 큐를 적용할 때 그 메일의 날짜를 찾는 데 씁니다
+function mailDateFromLog(ss, msgId) {
+  const logSheet = ss.getSheetByName(CONFIG.LOG_SHEET_NAME);
+  if (!logSheet || logSheet.getLastRow() < 2) return null;
+  const hit = logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 2).getValues().reverse().find(r => String(r[0]) === String(msgId));
+  const ms = hit ? kstTimeMs(hit[1]) : 0;
+  return ms ? new Date(ms) : null;
 }
 
 function clipText(s) {
@@ -146,7 +196,7 @@ function readTodoKeys(todoSheet) {
 // 다른 프로그램(ATDT)이 바꾸면 매시간 실행(runProgressCheck) 시작 때 처리합니다.
 // 적용: 마스터의 현재 값이 `기존값` 과 같을 때만 `제안값` 을 씁니다 (그사이 사람이 고쳤으면 덮어쓰지 않음).
 // ---------------------------------------------------------------------------
-function applyQueueDecisions(queueSheet, masterSheet, colMap, writer) {
+function applyQueueDecisions(queueSheet, masterSheet, colMap, writer, ss, history) {
   if (queueSheet.isVirtual || queueSheet.getLastRow() < 2) return { applied: 0, ignored: 0, refused: 0 };
   const C = {}; QUEUE_HEADERS.forEach((h, i) => { C[h] = i; });
   const values = queueSheet.getRange(2, 1, queueSheet.getLastRow() - 1, QUEUE_HEADERS.length).getValues();
@@ -181,6 +231,12 @@ function applyQueueDecisions(queueSheet, masterSheet, colMap, writer) {
 
     writer.setCell(masterSheet, masterRow, colMap[check.colName], check.value,
                    Object.assign({}, ctx, { colName: check.colName, reason: `확인 큐 적용 (${r[C['ID']]})` }));
+    // v2.1: 사람이 받아들인 값도 메일에서 온 값으로 남겨, 다음 메일의 일정 변경이 다시 확인 큐로 오지 않게 합니다
+    if (history && LLM_DATE_COLUMNS.includes(check.colName)) {
+      const mailDate = mailDateFromLog(ss, r[C['메시지ID']]) || new Date(kstTimeMs(r[C['생성시각']]) || Date.now());
+      history.record({ testNumber, colName: check.colName, before: nowValue, value: check.value, mailDate, msgId: r[C['메시지ID']],
+                       kind: /실제 발송일/.test(String(r[C['사유']])) ? '발송' : '예정', subject: `확인 큐 적용 (${r[C['ID']]})` });
+    }
     writer.setCell(queueSheet, row, C['처리시각'] + 1, now, ctx);
     result.applied++;
   });
@@ -223,7 +279,9 @@ function onQueueEdit(e) {
     const queueSheet = ss.getSheetByName(CONFIG.QUEUE_SHEET_NAME);
     const masterSheet = ss.getSheetByName(CONFIG.MASTER_SHEET_NAME);
     if (!queueSheet || !masterSheet) return;
-    applyQueueDecisions(queueSheet, masterSheet, getColumnMap(masterSheet, CONFIG.HEADER_ROW), writer);
+    const history = openScheduleHistory(ss, writer);
+    if (!history) return;
+    applyQueueDecisions(queueSheet, masterSheet, getColumnMap(masterSheet, CONFIG.HEADER_ROW), writer, ss, history);
   });
 }
 
