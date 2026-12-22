@@ -15,7 +15,7 @@ function parseBasicInfo(subject, sender, body, testNumber) {
   let email = "";
   const senderMatch = sender.match(/(.*?)\s*<(.+?)>/);
   if (senderMatch) {
-    name = senderMatch[1].replace(/["']/g, "").trim();
+    name = senderMatch[1].replace(/["'\\]/g, "").trim();   // 따옴표를 이스케이프한 이름(\"홍길동\")의 \ 도 지움
     email = senderMatch[2].trim();
   }
 
@@ -147,14 +147,234 @@ function cleanEmailBody(body) {
   return lines.slice(0, cut).join('\n').trim();
 }
 
+// 전달 메일인지 (제목이 Fwd/FW 이거나 본문에 전달 구분선이 있음)
+function isForwardedMail(subject, cleanBody) {
+  return /^(fwd?|전달)\s*:/i.test(String(subject || '').trim()) ||
+    /^-{3,}\s*(Forwarded message|전달된 메일|전달된 메시지)\s*-{3,}\s*$/im.test(String(cleanBody || ''));
+}
+
 // 인용문을 자른 본문이 거의 비었는지 (공백을 뺀 글자가 5자 미만)
 function isBodyNearlyEmpty(text) {
   return String(text || '').replace(/\s/g, '').length < 5;
 }
 
 // ---------------------------------------------------------------------------
+// 일정 읽기 (3단계 v2.0·v2.1). 순수 함수.
+//   띄어쓰기·전각 문자·기호가 달라도 읽도록 줄에서 공백을 모두 지운 뒤 "항목 1개 + 날짜 1개" 인 줄만 확정합니다.
+//   애매한 줄은 추측하지 않고 lines 에만 남깁니다 → Gemini 도 못 읽으면 할 일로 알림 (findUnreadSchedule)
+// ---------------------------------------------------------------------------
+const SCHEDULE_DATE_SRC = '(?:(20\\d{2})[-./년])?(\\d{1,2})([-./월])(\\d{1,2})(?![\\d/]|건|개|명|회|%)일?(?:\\(?([월화수목금토일])(?:요일)?\\))?';
+// 일정이 아니라 회신 기한·예전 일정·접속 안내일 수 있는 말
+const SCHEDULE_AMBIGUOUS = /회신|까지|요청|기존|당초|변경전|이전일정|취소|조치|완료|관련|방화벽|중하루|가능기간|가능일/;
+const SCHEDULE_BLOCK_TITLE = /^[^가-힣A-Za-z0-9]*(?:변경된?|전체)?시험일정(?:\(?(?:예정|변경|안)\)?)?[^가-힣A-Za-z0-9]*$/;
+
+// 메일 1통의 일정. TTA 메일은 "[시험일정(예정)]" 아래에 항목을 적으므로, 이 묶음이 있으면 항목은 묶음 안에서만 읽습니다.
+// 반환: {
+//   notice   : 일정을 알리는 메일로 보임 (묶음이 있거나, 기간이 있거나, 항목+날짜 줄이 2개 이상이거나, 제목이 일정 안내)
+//   dates    : [{ colName, value, kind: '예정'|'발송', sure }]  sure = 묶음 안에서 요일까지 맞은 날짜 (Gemini 가 달라도 이 값을 씀)
+//   suspects : [{ colName, value, kind, reason }]   undecided: [{ colName, values }]  "12/22(화) 또는 12/23(수): 패치"
+//   lines    : [{ text, dates }]  누락 검사용         promises : 업체가 "패치는 12월 23일에 진행하겠습니다" 처럼 쓴 줄
+// }
+function parseScheduleDates(body, mailDate, subject) {
+  const found = [], undecided = [], lines = [], promises = [];
+  const block = scheduleBlock(body, mailDate);
+  let itemLines = 0, hasPeriod = false;
+
+  const readLine = ({ text: raw, joined }, inBlock) => {
+    const s = compactLine(raw);
+    const dates = findScheduleDates(s, mailDate);
+    if (!dates.length) return;
+    const line = { text: raw.trim(), dates: dates.map(d => d.value) };
+    const between = dates.length === 2 ? s.slice(dates[0].end, dates[1].start) : '';
+
+    // 시험 기간: 12/16(수)~01/05(화) 13WD
+    if (/^(부터)?[~\-](총)?$/.test(between) && /\dWD|시험기간|시험.*진행/i.test(s) &&
+        !SCHEDULE_AMBIGUOUS.test(s.replace(/까지/g, '')) && dates[0].value <= dates[1].value) {
+      hasPeriod = true;
+      found.push(Object.assign({ colName: '시험시작일' }, dates[0]), Object.assign({ colName: '시험종료일' }, dates[1]));
+      lines.push(line);
+      return;
+    }
+    // 시험 시작: 12월 15일(화)부터 총 13일 동안
+    if (dates.length === 1 && /시험/.test(s) && /^부터(총)?\d+(일|WD)/i.test(s.slice(dates[0].end))) {
+      hasPeriod = true;
+      found.push(Object.assign({ colName: '시험시작일' }, dates[0]));
+      lines.push(line);
+      return;
+    }
+    if (block && !inBlock) return;   // 묶음 밖의 "패치 관련 12/23 방화벽 개방" 같은 문장은 일정이 아님
+
+    const cols = scheduleColumnsIn(s);
+    if (!cols.length) return;
+    itemLines++;
+    if (!joined && cols.length === 1 && dates.length === 2 && /^(또는|혹은|이나|or)$/i.test(between)) {
+      undecided.push({ colName: cols[0], values: line.dates });
+      return;
+    }
+    lines.push(line);
+    if (joined || cols.length !== 1 || dates.length !== 1 || SCHEDULE_AMBIGUOUS.test(s)) return;
+    if (cols[0] === '패치' && /진행|하겠|예정|희망|가능/.test(s)) promises.push(line);
+    found.push(Object.assign({ colName: cols[0], sure: inBlock && dates[0].hasWeekday }, dates[0]));
+  };
+  splitScheduleLines(body, mailDate).forEach(l => readLine(l, false));
+  if (block) splitScheduleLines(block, mailDate).forEach(l => {
+    // 기간 줄이 묶음 안에 있으면 위에서 이미 읽음
+    if (!lines.some(x => x.text === l.text.trim())) readLine(l, true);
+  });
+
+  const isReply = /^(re|fwd?)\s*:/i.test(String(subject || '').trim());
+  const titleNotice = !isReply && /일정안내/.test(compactLine(subject));
+  const out = { notice: !!block || hasPeriod || itemLines >= 2 || titleNotice, dates: [], suspects: [], undecided: [], lines, promises };
+
+  // 한 줄짜리는 맥락을 알 수 없어 확정하지 않음 (Gemini 에 맡김). 묶음 안이면 한 줄이어도 확정 (2차 결함리포트 메일은 패치 한 줄뿐)
+  if (block || hasPeriod || itemLines >= 2) {
+    out.undecided = undecided;
+    LLM_DATE_COLUMNS.forEach(colName => {
+      const hits = found.filter(f => f.colName === colName);
+      if (!hits.length) return;
+      const values = hits.map(h => h.value).filter((v, i, a) => a.indexOf(v) === i);
+      if (values.length > 1) out.suspects.push({ colName, value: values[0], kind: '예정', reason: `메일에 날짜가 여러 개: ${values.join(', ')}` });
+      else if (hits.some(h => !h.weekdayOk)) out.suspects.push({ colName, value: values[0], kind: '예정', reason: '메일의 날짜 표기나 요일이 맞지 않음' });
+      else out.dates.push({ colName, value: values[0], kind: '예정', sure: hits.some(h => h.sure) });
+    });
+  }
+
+  // "1차 결함리포트 송부" 메일: 보낸 날이 실제 발송일
+  const sent = isReply ? null : sentReportRound(subject, body);
+  if (sent) {
+    const colName = `${sent.round}차결함`;
+    const item = { colName, value: kstYmd(mailDate), kind: '발송', sure: true };
+    out.dates = out.dates.filter(d => d.colName !== colName);
+    out.suspects = out.suspects.filter(d => d.colName !== colName);
+    if (sent.mismatch) out.suspects.push(Object.assign(item, { reason: `제목은 ${sent.round}차, 본문은 ${sent.mismatch}차 결함리포트` }));
+    else out.dates.push(item);
+  }
+  return out;
+}
+
+// "[시험일정(예정)]" 다음 줄부터 "이후~ : 회귀 시험" 까지. 없으면 ''
+function scheduleBlock(body, mailDate) {
+  const all = String(body || '').split(/\r?\n/);
+  const at = all.findIndex(l => SCHEDULE_BLOCK_TITLE.test(compactLine(l)));
+  if (at < 0) return '';
+  const picked = [];
+  for (const l of all.slice(at + 1)) {
+    const s = compactLine(l);
+    if (!s) continue;
+    if (/이후/.test(s) || s.length > 60) break;
+    if (!findScheduleDates(s, mailDate).length && !scheduleColumnsIn(s).length) break;
+    picked.push(l);
+  }
+  return picked.join('\n') || ' ';
+}
+
+// 결함리포트 송부 메일의 회차. "…, 1차 결함리포트 송부" · "[TTA] 결함리포트 송부 - 2차". 본문의 회차가 다르면 mismatch
+function sentReportRound(subject, body) {
+  const s = compactLine(subject);
+  const m = s.match(/([123])차결[함합]리포트(?:송부|발송)/) || s.match(/결[함합]리포트(?:송부|발송)-?([123])차/);
+  if (!m) return null;
+  const b = compactLine(String(body || '').replace(/\r?\n/g, ' ')).match(/([123])차(?:\([^)]*\))?결[함합]리포트를?(?:송부|발송)/);
+  return { round: m[1], mismatch: b && b[1] !== m[1] ? b[1] : null };
+}
+
+function kstYmd(date) {
+  return new Date(date.getTime() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+// 본문을 일정 줄로 나눕니다. 쉼표로 이어 쓴 일정은 따로, 표처럼 항목과 날짜가 다른 줄에 있으면 합쳐서(joined) 봅니다.
+// joined 는 짝이 틀릴 수 있어 확정하지 않고 누락 검사에만 씁니다.
+function splitScheduleLines(body, mailDate) {
+  const parts = [];
+  String(body || '').split('\n').forEach(line => {
+    // "결함리포트 발송: (1차) 4/13(월), (2차) 4/16(목)" → 쉼표로 나눈 뒤에도 결함리포트 회차임을 알게
+    const t = /결\s*[함합]\s*리포트/.test(line) ? line.replace(/\(\s*([123])\s*차\s*\)/g, '$1차 결함 ') : line;
+    t.split(/[,;]|(?<=[다요])\.\s+/).forEach(p => { if (compactLine(p)) parts.push(p); });
+  });
+  const kind = t => {
+    const s = compactLine(t);
+    if (s.length > 25) return '';
+    const dates = findScheduleDates(s, mailDate);
+    if (!dates.length) return scheduleColumnsIn(s).length ? 'col' : '';
+    return dates.length === 1 && s.length - (dates[0].end - dates[0].start) <= 2 ? 'date' : '';   // 날짜만 있는 줄
+  };
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    const a = kind(parts[i]), b = i + 1 < parts.length ? kind(parts[i + 1]) : '';
+    if (a && b && a !== b) out.push({ text: `${parts[i].trim()} ${parts[++i].trim()}`, joined: true });
+    else out.push({ text: parts[i], joined: false });
+  }
+  return out;
+}
+
+// 전각 → 반각, 보이지 않는 글자·공백 제거, 물결표·줄표 통일. 숫자 사이의 공백은 한 칸 남깁니다 ("12/22 1차" 가 "12/221차" 로 붙지 않게)
+function compactLine(text) {
+  return String(text || '').normalize('NFKC')
+    .replace(/[\u00AD\u200B-\u200F\u2060\uFEFF]/g, '')
+    .replace(/\s+/g, (sp, i, all) => (/\d/.test(all[i - 1] || '') && /\d/.test(all[i + sp.length] || '') ? ' ' : ''))
+    .replace(/[\u223C\u301C\u02DC]/g, '~')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    // 벌어진 숫자 붙이기: "12/2 8(월)" → 12/28, "1 2/28" → 12/28. "12/2 1차"·"12/2 9시" 는 그대로
+    .replace(/(^|[^\d])(\d) (\d)(?=[\/월]\d)/g, '$1$2$3')
+    .replace(/([\/월]\d) (\d)(?!\d|차|시|:\d\d)/g, '$1$2')
+    .replace(/([\/월]\d{2})(?=\d{1,2}WD)/gi, '$1 ');
+}
+
+// 공백을 지운 줄에서 날짜 찾기. 년도가 없으면 메일 날짜에 가장 가까운 해 (12월 메일의 01/05 → 다음 해)
+function findScheduleDates(s, mailDate) {
+  const re = new RegExp(SCHEDULE_DATE_SRC, 'g');
+  const out = [];
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const [, year, mm, sep, dd, weekday] = m;
+    // 년도도 요일도 없는 "1.2"·"3-4" 는 목차·버전 번호일 수 있어 날짜로 보지 않음
+    if (!year && !weekday && (sep === '.' || sep === '-')) { re.lastIndex = m.index + 1; continue; }   // "1.12/22" 의 12/22 를 이어서 찾음
+    if (m.index > 0 && /[\d.]/.test(s[m.index - 1])) {
+      // 앞이 숫자로 이어지면 (예: v1.12/3) 날짜로 보지 않음. "1.12/22" 같은 목록 번호는 허용
+      if (!/(^|[^\d.v])\d{1,2}\.$/i.test(s.slice(0, m.index))) continue;
+    }
+    const value = year ? normalizeYmd(`${year}-${mm}-${dd}`) : nearestYmd(Number(mm), Number(dd), mailDate);
+    if (!value) continue;
+    // 요일이 다르거나, 날짜 뒤에 숫자 하나가 떨어져 있으면 ("12월 2일 8") 확실하지 않은 날짜 → 확인 큐
+    const looseDigit = !weekday && /^ ?\d(?!\d|차|시|:\d\d)/.test(s.slice(re.lastIndex));
+    const weekdayOk = !looseDigit && (!weekday || '일월화수목금토'[new Date(`${value}T00:00:00Z`).getUTCDay()] === weekday);
+    out.push({ value, weekdayOk, hasWeekday: !!weekday, start: m.index, end: re.lastIndex });
+  }
+  return out;
+}
+
+function nearestYmd(month, day, mailDate) {
+  const base = mailDate.getTime();
+  const y = mailDate.getUTCFullYear();
+  const c = [y - 1, y, y + 1].map(yy => normalizeYmd(`${yy}-${month}-${day}`)).filter(Boolean)
+    .sort((a, b) => Math.abs(new Date(`${a}T00:00:00Z`).getTime() - base) - Math.abs(new Date(`${b}T00:00:00Z`).getTime() - base));
+  return c[0] || null;
+}
+
+// 공백을 지운 줄에 나온 일정 열. '결합' 은 자주 나는 오타
+function scheduleColumnsIn(s) {
+  const cols = [];
+  const re = /([123])차(?:결[함합]|리포트)/g;
+  let m;
+  while ((m = re.exec(s)) !== null) if (!cols.includes(`${m[1]}차결함`)) cols.push(`${m[1]}차결함`);
+  if (/패치/.test(s)) cols.push('패치');
+  if (/시험시작일|시험개시일/.test(s)) cols.push('시험시작일');
+  if (/시험종료일?/.test(s)) cols.push('시험종료일');
+  return cols;
+}
+
+// 일정 줄 가운데 날짜가 반영(또는 확인 큐·시트의 기존 값)에 하나라도 없는 줄. 일정 안내인데 읽은 줄이 없으면 빈 줄 1개
+function findUnreadSchedule(schedule, check, currentRowData) {
+  if (!schedule.notice) return [];
+  const known = check.updates.concat(check.queued).map(u => u.value).concat(check.handled || [])
+    .concat(LLM_DATE_COLUMNS.map(c => normalizeYmd(currentRowData[c]))).filter(Boolean);
+  if (!schedule.lines.length && schedule.undecided.length) return [];
+  if (!schedule.lines.length) return check.updates.concat(check.queued).some(u => LLM_DATE_COLUMNS.includes(u.colName)) ? [] : [''];
+  return schedule.lines.filter(l => l.dates.some(d => !known.includes(d))).map(l => l.text);
+}
+
+// ---------------------------------------------------------------------------
 // 시험시작 안내 메일 (2단계 v1.9). 순수 함수.
-//   "[TTA] TTA-26-03488 ㈜위해관리연구소, GS시험 시작 안내" 같은 제목: 시험번호가 처음 나오는 메일이라 착수 행과 맞춥니다.
+//   "[TTA] TTA-26-00102 ㈜라마바연구소, GS시험 시작 안내" 같은 제목: 시험번호가 처음 나오는 메일이라 착수 행과 맞춥니다.
 // ---------------------------------------------------------------------------
 // Re:/Fwd:/RE:/FW: 가 아니고, "시험 시작 안내" 를 포함하고, 시험번호가 있으면 true
 function isTestStartNotice(subject) {
@@ -164,7 +384,7 @@ function isTestStartNotice(subject) {
 }
 
 // 시험번호 뒤부터 첫 `,` 또는 ` - ` 앞까지가 기업명
-//   "[TTA] TTA-26-02764 한호산업 ㈜, R&D 검증 시험 시작 안내" → "한호산업 ㈜"
+//   "[TTA] TTA-26-00105 파하산업 ㈜, R&D 검증 시험 시작 안내" → "파하산업 ㈜"
 function parseCompanyFromStartSubject(subject, testNumber) {
   const s = String(subject || '');
   if (!testNumber) return '';

@@ -4,6 +4,7 @@ const CONFIG = {
   LOG_SHEET_NAME: '처리로그',
   QUEUE_SHEET_NAME: '확인 큐',
   TODO_SHEET_NAME: '할 일',
+  HISTORY_SHEET_NAME: '일정이력', // v2.1: 마스터의 일정이 어느 메일에서 온 값인지 (없으면 자동으로 만듦)
   SIM_SHEET_NAME: '시뮬레이션', // DRY_RUN 일 때만 씁니다 (사본에서만 자동 생성)
   TIME_BUDGET_MS: 5 * 60 * 1000, // B3: 5분이 지나면 남은 메일은 다음 주기에
   HEADER_ROW: 1,

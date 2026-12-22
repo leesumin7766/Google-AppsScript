@@ -133,10 +133,21 @@ function classifyGeminiResponse(code, text) {
   }
 }
 
-// LLM 에 보내기 전 가림: IP → 전화번호(+82 / 하이픈·점·공백·붙여쓰기 / 지역번호)
+// 접속 정보 가림 (v2.0): 비밀번호·계정·키 이름 뒤의 값과 링크의 ? 뒤를 지웁니다.
+//   "PW : 값"·"비밀번호: 값" → 줄 끝까지 / "PW 값"(기호 없음) → 이어지는 영문·숫자·기호까지 / 이름만 있는 줄 → 다음 줄의 값
+const SECRET_LABEL = '(?:pass\\s?word|passwd|passcode|pwd?|비밀\\s?번호|패스워드|비번|암호|\\bid|user\\s?name|\\buser|login|아이디|계정|(?:라이[선센]스|인증|접근|보안)\\s?(?:코드|키|번호)|api[\\s_-]?key|secret|token|토큰)';
+function maskCredentials(text) {
+  return text
+    .replace(/(https?:\/\/[^\s?]+)\?[^\s]+/gi, '$1?***')
+    .replace(new RegExp(`(${SECRET_LABEL}[ \\t]*(?:\\([^)\\n]*\\))?[ \\t]*[:：=][ \\t]*)[^\\s][^\\n]*`, 'gi'), '$1***')
+    .replace(new RegExp(`(${SECRET_LABEL}[ \\t]+)(?!\\*\\*\\*)[\\x21-\\x7e][\\x20-\\x7e]{2,}`, 'gi'), '$1***')
+    .replace(new RegExp(`(${SECRET_LABEL}[ \\t]*[:：=]?[ \\t]*\\n[ \\t]*)(?!\\*\\*\\*)[\\x21-\\x7e]{4,}(?=[ \\t]*(?:\\n|$))`, 'gi'), '$1***');
+}
+
+// LLM 에 보내기 전 가림: 접속 정보 → IP → 전화번호(+82 / 하이픈·점·공백·붙여쓰기 / 지역번호)
 function maskSensitiveData(text) {
   if (!text) return text;
-  let masked = text.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '***.***.***.***');
+  let masked = maskCredentials(String(text).replace(/\r\n?/g, '\n')).replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '***.***.***.***');
   masked = masked.replace(/\+82[-.\s]?\(?0?\d{1,2}\)?[-.\s]?\d{3,4}[-.\s]?\d{4}\b/g, '***-****-****');
   masked = maskPhoneNumber(masked);
   masked = masked.replace(/\b\d{3}-\d{3,4}-\d{4}\b/g, '***-****-****');
@@ -186,19 +197,64 @@ const DATE_ORDER_RULES = [
 //   queued       : 확인 큐로 보낼 열 [{ colName, current, value, reason }] (A1: 그 열만 보냄)
 //   queueReasons : queued 의 사유 문자열
 //   ignored      : 허용되지 않은 열 등 버린 제안 [{ colName, value, reason }]
-function checkLlmUpdates(llmResult, currentRowData, colMap) {
-  const out = { updates: [], queued: [], queueReasons: [], ignored: [] };
+//   same         : 시트에 이미 같은 날짜가 있던 열 수
+//   stale        : 더 나중 메일의 값이 있어 건너뛴 열 수 / confirmed: 메일과 시트가 같은 일정 (이력에 남김) / handled: 규칙이 처리한 날짜
+// schedule (v2.0, 선택): parseScheduleDates 결과. 메일 문장에서 읽은 날짜가 우선이고, LLM 이 다른 날짜를 내면 확인 큐로 보냅니다.
+//   문장에서 읽은 updates 에는 rule: true 가 붙습니다 (LLM 확신도와 관계없이 반영)
+// opts (v2.1, 선택): { history: { 열: { value, at, kind } }, mailAt } — 일정이력에서 읽은 '이 열을 마지막으로 정한 메일'
+function checkLlmUpdates(llmResult, currentRowData, colMap, schedule, opts) {
+  const history = (opts && opts.history) || {};
+  const mailAt = opts && opts.mailAt ? opts.mailAt : Infinity;
+  const out = { updates: [], queued: [], queueReasons: [], ignored: [], same: 0, stale: 0, confirmed: [], handled: [] };
   const queue = (colName, current, value, reason) => {
     out.queued.push({ colName, current: current === undefined ? null : current, value, reason });
     out.queueReasons.push(`[${colName}] ${reason}`);
   };
-  const proposals = [];
+  let proposals = [];
   (Array.isArray(llmResult.열갱신) ? llmResult.열갱신 : []).forEach(u => {
     if (u && u.열) proposals.push({ colName: normalizeHeader(u.열), value: u.값, source: 'LLM: 열갱신' });
   });
   if (llmResult.상태변경) proposals.push({ colName: '상태', value: llmResult.상태변경, source: 'LLM: 상태변경' });
 
+  // v2.1: 이 메일보다 나중 메일에서 온 값이 이미 있으면 옛 메일은 그 열을 건드리지 않음
+  const isStale = colName => !!(history[colName] && history[colName].at > mailAt);
+  proposals = proposals.filter(p => {
+    if (!isStale(p.colName)) return true;
+    out.ignored.push({ colName: p.colName, value: String(p.value), reason: '더 나중 메일의 값이 있음' });
+    return false;
+  });
+
   const dateUpdates = [];
+  if (schedule) {
+    const byRule = {};
+    schedule.dates.concat(schedule.suspects, schedule.undecided || []).forEach(r => { byRule[r.colName] = true; });
+    const llmDates = proposals.filter(p => byRule[p.colName]);
+    proposals = proposals.filter(p => !byRule[p.colName]);
+
+    schedule.dates.concat(schedule.suspects).forEach(r => {
+      if (!colMap[r.colName]) return;
+      out.handled.push(r.value);
+      if (isStale(r.colName)) { out.stale++; return; }
+      const current = currentRowData[r.colName];
+      const now = normalizeYmd(current);
+      const known = history[r.colName];
+      const label = r.kind === '발송' ? '실제 발송일: ' : '';
+      if (now === r.value) { out.same++; if (!r.reason) out.confirmed.push(r); return; }
+      if (r.reason) { queue(r.colName, current, r.value, label + r.reason); return; }
+
+      const other = llmDates.filter(p => p.colName === r.colName).map(p => normalizeYmd(p.value)).find(v => v && v !== r.value);
+      if (other && !r.sure) { queue(r.colName, current, r.value, `메일 문장은 ${r.value}, Gemini 는 ${other}`); return; }
+
+      if (current !== null && current !== undefined && String(current).trim() !== '') {
+        // 시트 값이 이전 메일에서 온 그대로일 때만 새 일정으로 바꿉니다
+        if (!known) { queue(r.colName, current, r.value, `${label}덮어쓰기 충돌 (기존값: ${now || current})`); return; }
+        if (known.value !== now) { queue(r.colName, current, r.value, `${label}덮어쓰기 충돌: 사람이 고친 값 (메일에서 온 값: ${known.value})`); return; }
+        if (known.kind === '발송') { queue(r.colName, current, r.value, `${label}이미 ${now} 에 발송한 것으로 기록됨`); return; }
+      }
+      dateUpdates.push({ colName: r.colName, value: r.value, reason: r.kind === '발송' ? '규칙: 결함리포트 송부 메일' : '규칙: 일정 안내', rule: true, kind: r.kind });
+    });
+  }
+
   for (const p of proposals) {
     const value = (p.value === null || p.value === undefined) ? '' : String(p.value).trim();
     if (!ALLOWED_COLUMNS.includes(p.colName)) { out.ignored.push({ colName: p.colName, value, reason: '허용되지 않은 열' }); continue; }
@@ -219,7 +275,7 @@ function checkLlmUpdates(llmResult, currentRowData, colMap) {
     const ymd = normalizeYmd(value);
     if (!ymd) { queue(p.colName, current, value, `날짜 형식(yyyy-MM-dd) 아님: ${value}`); continue; }
     if (hasCurrent) {
-      if (normalizeYmd(current) === ymd) continue;                 // A1: 같은 날짜는 충돌이 아님
+      if (normalizeYmd(current) === ymd) { out.same++; continue; }  // A1: 같은 날짜는 충돌이 아님
       queue(p.colName, current, ymd, `덮어쓰기 충돌 (기존값: ${current})`);
       continue;
     }
