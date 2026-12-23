@@ -1,6 +1,6 @@
 // 착수 메일 전용 처리 로직 (시험번호 없음, 새 행 생성)
 // logState: getLogState() 결과. 2단계(v1.9): 같은 실행의 진행 처리와 공유합니다 (여기서 쓴 메시지는 그 상태에 추가)
-function processInitiationEmails(masterSheet, logSheet, headers, logState, writer, deadline) {
+function processInitiationEmails(masterSheet, logSheet, headers, logState, writer, deadline, history) {
   const threads = GmailApp.search(getSetting('INIT_SEARCH_QUERY', CONFIG.INIT_SEARCH_QUERY));
   const keys = headers.map(h => (h ? normalizeHeader(h) : ''));   // C2: 헤더 정규화
   const skipCols = getFormulaColumnIndexes(headers);
@@ -23,7 +23,7 @@ function processInitiationEmails(masterSheet, logSheet, headers, logState, write
       const date = msg.getDate();
       const body = msg.getPlainBody();
 
-      const initData = parseInitiationEmail(sender, body, date);
+      const initData = parseInitiationEmail(sender, body, date, subject);
 
       // C1: 수식 열을 뺀 모든 열 기준으로 새 행 위치를 정합니다 (appendRow 는 F열 수식 아래로 감)
       const rowIndex = findNewRowIndex(writer.getAllValues(masterSheet, headers.length), skipCols, CONFIG.DATA_START_ROW);
@@ -40,6 +40,9 @@ function processInitiationEmails(masterSheet, logSheet, headers, logState, write
         if (!k || v === undefined || v === '' || skipCols.includes(i + 1)) return;
         writer.setCell(masterSheet, rowIndex, i + 1, v, { msgId: msgId, testNumber: '', colName: k, reason: '착수메일: 새 행 생성' });
       });
+      // v2.2: 시험번호가 아직 없어 '착수:<메시지ID>' 로 남기고, 번호가 붙을 때 옮겨 적습니다 (history.adopt)
+      LLM_DATE_COLUMNS.concat(FACT_COLUMNS).filter(c => initData[c] && keys.includes(c)).forEach(c =>
+        history.record({ testNumber: `착수:${msgId}`, colName: c, before: '', value: factText(c, initData[c]), kind: '메일', mailDate: date, msgId, subject }));
       writer.log(logSheet, msgId, date, `착수메일 인식: ${rowIndex}행 생성 성공 (시험시작일: ${initData['시험시작일']})`, '');
       logState[msgId] = { row: undefined, status: LOG_STATUS.DONE, attempts: 0 };
     }

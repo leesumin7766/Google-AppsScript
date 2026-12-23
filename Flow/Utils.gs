@@ -23,7 +23,7 @@ function getColumnMap(sheet, headerRow) {
 // D1: Flow 가 쓰는 마스터 열. 없으면 그 열의 값은 조용히 버려지므로 실행할 때마다 로그를 남깁니다.
 function requiredMasterColumns() {
   return ['시험번호', '년도', '기업명', '담당자', '상태', '진행상황',
-          '상담자', '시험안내일', 'WD', '시험원'].concat(LLM_DATE_COLUMNS);
+          '상담자', '시험안내일', 'WD', '시험원', '제품명'].concat(LLM_DATE_COLUMNS);
 }
 
 // 반환: 없는 열 이름 목록 (순수 함수)
@@ -132,6 +132,25 @@ function findStartRowCandidates(masterValues, colMap, companyName, startRow) {
     if (stCol && isClosedStatus(row[stCol - 1])) continue;
     const name = String(row[nmCol - 1] === undefined ? '' : row[nmCol - 1]).trim();
     if (normalizeCompanyName(name) === want) out.push({ row: r + 1, name: name });
+  }
+  return out;
+}
+
+// v2.2: 착수 메일에 기업명이 없던 행 — 시험번호·기업명이 모두 빈칸이고, 시험시작일과 WD 가 시작 안내 메일과 같은 행.
+// 시험원이 양쪽에 있으면 한 명 이상 겹쳐야 합니다. 순수 함수. facts: { 시험시작일, WD, 시험원 }
+function findStartRowsBySchedule(masterValues, colMap, facts, startRow) {
+  const at = (row, c) => (colMap[c] ? row[colMap[c] - 1] : '');
+  const blank = v => v === '' || v === null || v === undefined || String(v).trim() === '';
+  if (!facts['시험시작일'] || !facts['WD']) return [];
+  const names = v => String(v || '').split(/[\n,]/).map(s => s.trim()).filter(Boolean);
+  const out = [];
+  for (let r = startRow - 1; r < masterValues.length; r++) {
+    const row = masterValues[r];
+    if (!blank(at(row, '시험번호')) || !blank(at(row, '기업명')) || isClosedStatus(at(row, '상태'))) continue;
+    if (normalizeYmd(at(row, '시험시작일')) !== facts['시험시작일'] || factText('WD', at(row, 'WD')) !== factText('WD', facts['WD'])) continue;
+    const mine = names(at(row, '시험원')), theirs = names(facts['시험원']);
+    if (mine.length && theirs.length && !mine.some(n => theirs.includes(n))) continue;
+    out.push({ row: r + 1, name: '' });
   }
   return out;
 }

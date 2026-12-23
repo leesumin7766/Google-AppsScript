@@ -25,9 +25,12 @@ function runAll() {
     // 처리로그 상태를 한 번 읽어 두 단계가 같이 씁니다 (착수 단계는 자기가 쓴 메시지를 여기에 추가)
     const logState = getLogState(logSheet);
 
+    const history = openScheduleHistory(ss, writer);   // v2.1: 값이 어느 메일에서 왔는지 (v2.2: 착수 메일도 남김)
+    if (!history) return;
+
     // 1) 착수 메일: 새 행 생성 (Initiation.gs)
     Logger.log('🚀 [착수 메일 감지] 시작');
-    processInitiationEmails(masterSheet, logSheet, headers, logState, writer, deadline);
+    processInitiationEmails(masterSheet, logSheet, headers, logState, writer, deadline, history);
 
     // 2) 진행 메일: 확인 큐 결정 반영 → GS 라벨 처리
     if (!progressOk) {
@@ -36,14 +39,14 @@ function runAll() {
     }
     const queueSheet = ensureQueueSheet(ss, writer.dryRun);
     const todoSheet = ensureTodoSheet(ss, writer.dryRun);
-    const history = openScheduleHistory(ss, writer);   // v2.1: 일정이 어느 메일에서 온 값인지
-    if (!queueSheet || !todoSheet || !history) return;
+    if (!queueSheet || !todoSheet) return;
 
     // B2: 사람·ATDT 가 확인 큐에서 정한 것을 먼저 반영 (onEdit 를 놓친 것 포함)
     applyQueueDecisions(queueSheet, masterSheet, colMap, writer, ss, history);
 
     Logger.log('🚀 [진행 메일(GS 라벨) 처리] 시작');
     processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colMap, headers, logState, writer, deadline, history);
+    syncTodoDates(todoSheet, masterSheet, headers, colMap, writer, history);   // v2.2: 바뀐 일정에 맞춰 할 일 기한 정리
   });
 }
 
