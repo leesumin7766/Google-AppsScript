@@ -1632,6 +1632,105 @@ test('[v2.2] 한 메일에서 할 일을 여러 번 넣어도 ID 가 겹치지 �
   assert.strictEqual(flow.buildTodoRows([{ 내용: '나', 기한: null }], 'TTA-26-00001', 'm2', 'now', keys)[0][0], 'T-m2-2');
 });
 
+// ---- v2.3: 시험번호를 사람이 직접 넣는 흐름, 번호 없는 업체 메일 ----
+const NUM_COL = F.MASTER_HEADERS.indexOf('시험번호') + 1;
+const vendor = o => Object.assign({ id: 'v1', subject: '제품 설치 일정 문의', from: '홍길동 <hong@skysea.example>', to: F.MY_EMAIL, date: '2026-12-03T09:00:00+09:00', body: '안녕하세요.\n설치 일정 문의드립니다.' }, o);
+
+test('[v2.3] 착수 행에 번호를 직접 넣어도 이후 메일의 변경이 반영됨 (자동으로 채운 때와 같은 결과)', () => {
+  const auto = fullFlow().start(FULL.init).receive(FULL.start).receive(FULL.notice);
+  const typed = fullFlow().start(FULL.init);
+  typed.master.set(3, NUM_COL, 'tta-26-00109');
+  typed.receive(FULL.start).receive(FULL.notice);
+  assert.deepStrictEqual(Object.assign(typed.row(), { 시험번호: 'TTA-26-00109' }), auto.row());
+  assert.strictEqual(typed.queues().length + typed.todos().length, 0);
+});
+
+test('[v2.3] 일정 안내가 온 뒤에 번호를 넣으면: 밀린 메일이 반영되고 "마스터에 행 추가" 할 일이 닫힘', () => {
+  const o = fullFlow().start(FULL.init).receive(FULL.notice);
+  assert.ok(o.todos()[0].startsWith('마스터에 행 추가: TTA-26-00109') && o.todos()[0].endsWith('신규'));
+  o.master.set(3, NUM_COL, 'TTA-26-00109');
+  o.run();
+  const r = o.row();
+  assert.deepStrictEqual([r.시험시작일, r.시험종료일, r.WD, r.시험안내일], ['2026-12-02', '2026-12-16', '11', '2026-12-01']);
+  assert.deepStrictEqual(o.todos().map(t => t.split('|').pop()), ['무시']);
+  assert.strictEqual(o.queues().length, 0);
+});
+
+test('[v2.3] 번호를 넣으면서 사람이 고친 칸은 메일이 덮어쓰지 않음', () => {
+  const o = fullFlow().start(FULL.init);
+  o.master.set(3, NUM_COL, 'TTA-26-00109');
+  o.master.set(3, F.MASTER_HEADERS.indexOf('시험원') + 1, '최사람');
+  o.receive(FULL.start).receive(FULL.notice);
+  assert.strictEqual(o.row().시험원, '최사람');
+  assert.strictEqual(o.row().WD, '11');
+});
+
+test('[v2.3] 시작일·WD 가 같은 착수 행이 둘이고 하나만 번호가 있으면 시험원으로 가리고, 못 가리면 연결하지 않음', () => {
+  const mk = tester => { const flow = loadFlow(), rec = [];
+    const h = flow.openScheduleHistory(F.makeSpreadsheet(F.COPY_ID, F.makeMaster({ rows: [] })), { dryRun: false, appendRow: (s, r) => rec.push(r) });
+    const base = { mailDate: new Date('2026-11-16T10:00:00+09:00'), kind: '메일', testNumber: '착수:aBc', msgId: 'aBc' };
+    [['시험시작일', '2026-12-01'], ['WD', '10WD'], ['시험원', '김시험']].forEach(([colName, value]) => h.record(Object.assign({ colName, value }, base)));
+    const rows = [{ 시험번호: 'TTA-26-00109', 시험시작일: '2026-12-01', WD: 10, 시험원: tester, 상태: '접수' }, { 시험번호: '', 시험시작일: '2026-12-01', WD: 10, 시험원: '김시험', 상태: '접수' }];
+    return [h.adoptAll(rows), h.adoptAll([Object.assign({}, rows[0], { 시험원: '김시험' })]), h.adoptAll([rows[0]]), h.testOfMail('aBc')]; };
+  assert.deepStrictEqual(mk('이시험'), [0, 1, 0, 'TTA-26-00109']);
+  assert.deepStrictEqual(mk('김시험'), [0, 1, 0, 'TTA-26-00109']);
+});
+
+test('[v2.3] 번호 없는 업체 메일: 인용문의 번호, 내가 보냈던 주소(naver 포함), 회사 이름으로 찾음', () => {
+  const rows = [{ 시험번호: 'TTA-26-00109', 상태: '진행', 기업명: '㈜하늘바다소프트' }, { 시험번호: 'TTA-26-00110', 상태: '진행', 기업명: '가나다' }];
+  const found = (...mails) => { const o = fullFlow(rows); mails.forEach(m => o.receive(m)); return [o.row(3), o.row(4)].map(r => !!r.진행상황 || !!r.담당자); };
+  assert.deepStrictEqual(found(vendor({ body: '확인했습니다.\n\n-----Original Message-----\nFrom: 나\nSubject: [TTA] TTA-26-00109 일정' })), [true, false]);
+  assert.deepStrictEqual(found(Object.assign({}, FULL.notice, { to: 'skysea@naver.com' }), vendor({ from: 'skysea@naver.com' })), [true, false]);
+  assert.deepStrictEqual(found(vendor({ subject: '[하늘바다소프트] 제품 설치 및 설명', from: 'a@naver.com' })), [true, false]);
+  assert.deepStrictEqual(found(vendor({ body: '안녕하세요. 주식회사 하늘바다소프트 홍길동입니다.\n문의드립니다.', from: 'a@naver.com' })), [true, false]);
+  assert.deepStrictEqual(found(vendor({ from: 'a@naver.com' })), [false, false]);
+});
+
+test('[v2.3] 같은 업체의 시험이 둘이거나 번호 없는 새 행이 있으면 고르지 않음', () => {
+  const flow = loadFlow(), colMap = { 시험번호: 1, 상태: 2, 기업명: 3, 담당자: 4 };
+  const find = (rows, over) => flow.resolveTestNumber(Object.assign({ subject: '[가나다] 문의', from: 'kim@ganada.example', to: '', body: '문의', colMap, masterValues: [[], []].concat(rows) }, over));
+  const A = ['TTA-26-00001', '진행', '㈜가나다', 'kim@ganada.example'], B = ['TTA-26-00002', '진행', '가나다', 'lee@ganada.example'];
+  assert.strictEqual(find([A]).testNumber, 'TTA-26-00001');
+  assert.strictEqual(find([A, B]).testNumber, 'TTA-26-00001');                                      // 보낸 사람이 한쪽 담당자
+  assert.deepStrictEqual(Array.from(find([A, B], { from: 'new@ganada.example' }).candidates), ['TTA-26-00001', 'TTA-26-00002']);
+  assert.strictEqual(find([A, B], { from: 'new@ganada.example', body: 'TTA-26-00002 문의' }).testNumber, 'TTA-26-00002');
+  assert.strictEqual(find([A, ['', '접수', '가나다', '']]).testNumber, null);
+  assert.strictEqual(find([A, ['TTA-26-00002', '종료', '가나다', '']]).testNumber, 'TTA-26-00001');
+  assert.strictEqual(find([A], { subject: '문의', from: 'x@other.example', body: 'TTA-26-99999 와 관련하여' }).testNumber, null);  // 마스터에 없는 번호
+});
+
+test('[v2.3] 못 찾은 업체 메일은 다시 찾고, 찾으면 "시험번호 확인" 할 일이 닫힘. 그 전에는 다시 쌓이지 않음', () => {
+  const o = fullFlow([{ 상태: '접수', 기업명: '하늘바다소프트' }]).receive(vendor({ subject: '[하늘바다소프트] 제품 설치' }));
+  o.run();
+  assert.deepStrictEqual(o.todos().map(t => t.split('|').pop()), ['신규']);
+  assert.strictEqual(o.ss.getSheetByName('처리로그').data.filter(r => r[0] === 'v1').length, 1);
+  o.master.set(3, NUM_COL, 'TTA-26-00109');
+  o.run();
+  assert.ok(o.row().담당자.includes('hong@skysea.example'));
+  assert.deepStrictEqual(o.todos().map(t => t.split('|').pop()), ['무시']);
+  assert.strictEqual(o.ss.getSheetByName('처리로그').data.filter(r => r[0] === 'v1').length, 1);
+  assert.ok(o.ss.getSheetByName('처리로그').data.find(r => r[0] === 'v1')[3] === '완료');
+});
+
+test('[v2.3] 시험안내일: 결함리포트·패치 일정이 적힌 "시험 시작 안내" 도 인정. 시작일만 있으면 아님', () => {
+  const flow = loadFlow(), d = new Date('2026-12-17T16:29:00+09:00');
+  const at = (s, b) => flow.parseMasterFacts(b, d, s)['시험안내일'];
+  const plan = '12/21(월)~01/05(화) 11WD\n[시험일정(예정)]\n- 12/24(목) : 1차 결함리포트 발송\n- 12/30(수) : 패치';
+  assert.strictEqual(at('[TTA] TTA-26-00101 가나다, GS시험 시작 안내', plan), '2026-12-17');
+  assert.strictEqual(at('[TTA] TTA-26-00101 가나다, GS시험 시작 안내', 'GS시험이 12월 21일(월)부터 총 11일 동안 진행될 예정입니다.'), undefined);
+  assert.strictEqual(at('[TTA] GS 시험 인증 시작 안내 - TTA-26-00101, 가나다', plan), undefined);
+  assert.strictEqual(at('Re: [TTA] TTA-26-00101 가나다, GS시험 시작 안내', plan), undefined);
+  assert.strictEqual(at('[TTA] TTA-26-00101 가나다, 1차 결함리포트 송부', plan), undefined);
+});
+
+test('[v2.3] "WD 확인" 할 일은 시트를 메일 값으로 고치면 닫힘', () => {
+  const o = fullFlow([{ 시험번호: 'TTA-26-00109', 상태: '진행', 기업명: '하늘바다소프트', WD: 99 }]).receive(FULL.notice);
+  assert.ok(o.todos()[0].startsWith('WD 확인') && o.todos()[0].endsWith('신규'));
+  o.master.set(3, F.MASTER_HEADERS.indexOf('WD') + 1, 11);
+  o.run();
+  assert.ok(o.todos()[0].endsWith('무시'));
+});
+
 test('[v2.2] 메일에서 온 WD 를 사람이 고치면 다음 메일이 되돌리지 않음', () => {
   const o = fullFlow().receive(FULL.start);
   o.master.set(3, F.col('WD'), 12);

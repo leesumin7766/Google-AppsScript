@@ -146,12 +146,12 @@ function parseCompanyFromInitiation(subject, body) {
 
 // ---------------------------------------------------------------------------
 // 일정 말고 TTA 메일에 적힌 마스터 값 (v2.2). 순수 함수. 적혀 있지 않으면 그 키가 없습니다.
-//   시험안내일: "GS시험 일정 안내" 메일(회신·전달 아님)을 보낸 날 / WD: 기간·시작일 줄의 WD / 시험원: [시험담당자] 목록 / 제품명: "귀사의 '○○ v1.0' GS 시험이"
+//   시험안내일: 업체에 시험 일정을 안내한 날 (isScheduleNoticeMail) / WD: 기간·시작일 줄의 WD / 시험원: [시험담당자] 목록 / 제품명: "귀사의 '○○ v1.0' GS 시험이"
 // ---------------------------------------------------------------------------
 const FACT_COLUMNS = ['시험안내일', 'WD', '시험원', '제품명'];
 function parseMasterFacts(body, mailDate, subject) {
   const out = {};
-  if (isScheduleNoticeMail(subject)) out['시험안내일'] = kstYmd(mailDate);
+  if (isScheduleNoticeMail(subject, body, mailDate)) out['시험안내일'] = kstYmd(mailDate);
   const wd = parseWorkingDays(body, mailDate), testers = parseTesters(body), product = parseProductName(body);
   if (wd) out['WD'] = Number(wd);
   if (testers.length) out['시험원'] = testers.join('\n');
@@ -159,9 +159,12 @@ function parseMasterFacts(body, mailDate, subject) {
   return out;
 }
 
-// "패치 일정 안내" 는 아님
-function isScheduleNoticeMail(subject) {
-  return !/^(re|fwd?|전달)\s*:/i.test(String(subject || '').trim()) && /GS시험일정안내/i.test(compactLine(subject));
+// "GS시험 일정 안내", 또는 결함리포트·패치 일정이 함께 적힌 "시험 시작 안내" (v2.3). 회신·전달, "인증 시작 안내"(착수), "패치 일정 안내" 는 아님
+function isScheduleNoticeMail(subject, body, mailDate) {
+  const s = compactLine(subject);
+  if (/^(re|fwd?|전달)\s*:/i.test(String(subject || '').trim())) return false;
+  if (/GS시험일정안내/i.test(s)) return true;
+  return /시험시작안내/.test(s) && parseScheduleDates(body, mailDate, subject).dates.some(d => /^[123]차결함$|^패치$/.test(d.colName));
 }
 
 // "12/16(수)~01/05(화) 13WD" · "12월 15일(화)부터 총 13일 동안" · "시작일 : 2026년 10월 7일(수) , 25WD". 서로 다른 값이 있으면 '' (추측하지 않음)

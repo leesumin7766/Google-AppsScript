@@ -40,11 +40,19 @@ function processInitiationEmails(masterSheet, logSheet, headers, logState, write
         if (!k || v === undefined || v === '' || skipCols.includes(i + 1)) return;
         writer.setCell(masterSheet, rowIndex, i + 1, v, { msgId: msgId, testNumber: '', colName: k, reason: '착수메일: 새 행 생성' });
       });
-      // v2.2: 시험번호가 아직 없어 '착수:<메시지ID>' 로 남기고, 번호가 붙을 때 옮겨 적습니다 (history.adopt)
+      // v2.2: 시험번호가 아직 없어 '착수:<메시지ID>' 로 남기고, 번호가 붙을 때 옮겨 적습니다 (history.adoptAll)
       LLM_DATE_COLUMNS.concat(FACT_COLUMNS).filter(c => initData[c] && keys.includes(c)).forEach(c =>
         history.record({ testNumber: `착수:${msgId}`, colName: c, before: '', value: factText(c, initData[c]), kind: '메일', mailDate: date, msgId, subject }));
       writer.log(logSheet, msgId, date, `착수메일 인식: ${rowIndex}행 생성 성공 (시험시작일: ${initData['시험시작일']})`, '');
       logState[msgId] = { row: undefined, status: LOG_STATUS.DONE, attempts: 0 };
     }
   }
+}
+
+// 착수 메일에서 온 값의 기록을 시험번호에 연결합니다 (v2.3). 번호는 시작 안내 메일이 채우거나 사람이 직접 넣습니다
+function linkInitiationRows(masterSheet, headers, writer, history) {
+  const keys = headers.map(h => (h ? normalizeHeader(h) : ''));
+  const rows = writer.getAllValues(masterSheet, headers.length).slice(CONFIG.DATA_START_ROW - 1)
+    .map(r => { const o = {}; keys.forEach((k, i) => { if (k) o[k] = r[i]; }); return o; });
+  return history.adoptAll(rows);
 }

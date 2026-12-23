@@ -102,6 +102,7 @@ function getLogState(logSheet) {
       row: i + 2,
       status: String(r[3] || '').trim() || LOG_STATUS.DONE,
       attempts: Number(r[4]) || 0,
+      noNumber: String(r[3] || '').trim() === LOG_STATUS.QUEUED && /시험번호 없음/.test(String(r[2])),   // v2.3: 시험을 못 찾은 메일은 다음 실행에서 다시 찾음
     };
   });
   return state;
@@ -221,45 +222,75 @@ function emailDomain(email) {
   return i < 0 ? '' : String(email).slice(i + 1).toLowerCase();
 }
 
-// 마스터의 담당자 메일 도메인이 domains 중 하나인 행의 시험번호 (종료·중단 행 제외)
-// masterValues: 1행부터의 2차원 배열
-function findTestNumbersByDomain(domains, masterValues, colMap, startRow) {
-  const want = domains.filter(d => d && !CONFIG.SHARED_MAIL_DOMAINS.includes(d));
-  const tnCol = colMap['시험번호'], mgrCol = colMap['담당자'], stCol = colMap['상태'];
-  if (want.length === 0 || !tnCol || !mgrCol) return [];
-  const found = [];
-  for (let r = startRow - 1; r < masterValues.length; r++) {
-    const row = masterValues[r];
-    const tn = String(row[tnCol - 1] || '').trim().toUpperCase();
-    if (!tn) continue;
-    if (stCol && ['종료', '중단'].includes(String(row[stCol - 1] || '').trim())) continue;
-    const rowDomains = extractEmails(row[mgrCol - 1]).map(emailDomain);
-    if (rowDomains.some(d => want.includes(d)) && !found.includes(tn)) found.push(tn);
-  }
-  return found;
+// 마스터에서 진행 중인 행 (종료·중단·x 제외). testNumber 는 빈칸일 수 있음. 순수 함수
+function listActiveTests(masterValues, colMap, startRow) {
+  const at = (row, c) => { const v = colMap[c] ? row[colMap[c] - 1] : ''; return String(v === undefined || v === null ? '' : v).trim(); };
+  return masterValues.slice(startRow - 1).filter(row => !isClosedStatus(at(row, '상태')))
+    .map(row => ({ testNumber: at(row, '시험번호').toUpperCase(), company: normalizeCompanyName(at(row, '기업명')), emails: extractEmails(at(row, '담당자')) }))
+    .filter(t => t.testNumber || t.company);
 }
 
-// 제목 → 같은 스레드의 다른 제목 → 발신(내가 보냈으면 받는 사람) 도메인 순서로 찾습니다.
-// 후보가 하나일 때만 { testNumber, source }, 아니면 { testNumber: null, candidates, reason }.
+// 메일 주소 → 시험번호들 (v2.3). 시험번호가 정해진 GS 메일을 주고받은 업체 주소를 모읍니다. 내부 주소는 뺍니다. 순수 함수
+// mails: [{ testNumber, from, to }]
+function buildAddressBook(mails) {
+  const book = {};
+  mails.filter(m => m.testNumber).forEach(m => {
+    const from = externalEmails(m.from);
+    (from.length ? from : externalEmails(m.to)).forEach(e => {
+      book[e] = book[e] || [];
+      if (!book[e].includes(m.testNumber)) book[e].push(m.testNumber);
+    });
+  });
+  return book;
+}
+
+function externalEmails(text) {
+  return extractEmails(text).filter(e => e !== CONFIG.MY_EMAIL.toLowerCase() && !CONFIG.INTERNAL_DOMAINS.includes(emailDomain(e)));
+}
+
+// 어느 시험의 메일인지 찾습니다. 업체는 시험번호 없이 보내기도 합니다 (v2.3).
+//   제목 → 같은 스레드(제목, 착수 메일) → 본문·인용문의 시험번호 → 주고받은 메일 주소 → 주소의 도메인 → 회사 이름
+// 앞 단계에서 여러 개가 나오면 다음 단계로 좁힙니다. 하나로 정해질 때만 { testNumber, source }, 아니면 { testNumber: null, candidates, reason }.
 function resolveTestNumber(opts) {
   const fromSubject = extractTestNumbers([opts.subject]);
   if (fromSubject.length === 1) return { testNumber: fromSubject[0], source: '제목' };
   if (fromSubject.length > 1) return { testNumber: null, candidates: fromSubject, reason: '제목에 시험번호가 여러 개' };
 
-  const fromThread = extractTestNumbers(opts.threadSubjects || []);
-  if (fromThread.length === 1) return { testNumber: fromThread[0], source: '같은 스레드 제목' };
+  const fromThread = extractTestNumbers((opts.threadSubjects || []).concat(opts.threadLinked || []));
+  if (fromThread.length === 1) return { testNumber: fromThread[0], source: '같은 스레드' };
   if (fromThread.length > 1) return { testNumber: null, candidates: fromThread, reason: '같은 스레드에 시험번호가 여러 개' };
 
-  const addresses = opts.isMyEmail ? extractEmails(opts.to) : extractEmails(opts.from);
-  const domains = addresses.map(emailDomain);
-  // masterValues 는 배열 또는 배열을 돌려주는 함수 (필요할 때만 시트를 읽도록)
-  const masterValues = typeof opts.masterValues === 'function' ? opts.masterValues() : (opts.masterValues || []);
-  const fromDomain = findTestNumbersByDomain(domains, masterValues, opts.colMap || {}, opts.startRow || CONFIG.DATA_START_ROW);
-  if (fromDomain.length === 1) return { testNumber: fromDomain[0], source: `메일 도메인(${domains.join(', ')})` };
-  return {
-    testNumber: null, candidates: fromDomain,
-    reason: fromDomain.length === 0 ? '시험번호 후보 없음' : `도메인이 같은 진행 건이 여러 개`,
-  };
+  // masterValues·addressBook 은 값 또는 값을 돌려주는 함수 (필요할 때만 읽도록)
+  const value = (v, empty) => (typeof v === 'function' ? v() : (v || empty));
+  const rows = listActiveTests(value(opts.masterValues, []), opts.colMap || {}, opts.startRow || CONFIG.DATA_START_ROW);
+  const tests = rows.filter(t => t.testNumber);
+  const inBody = extractTestNumbers([opts.body]).filter(n => tests.some(t => t.testNumber === n));
+  if (inBody.length === 1) return { testNumber: inBody[0], source: '본문' };
+
+  const book = value(opts.addressBook, {});
+  const addresses = externalEmails(opts.isMyEmail ? opts.to : opts.from);
+  const domains = addresses.map(emailDomain).filter(d => !CONFIG.SHARED_MAIL_DOMAINS.includes(d));
+  const known = t => t.emails.concat(Object.keys(book).filter(e => book[e].includes(t.testNumber)));
+  const subject = normalizeCompanyName(opts.subject), text = opts.isMyEmail ? '' : normalizeCompanyName(cleanEmailBody(opts.body));
+  const steps = [
+    ['본문', t => inBody.includes(t.testNumber)],
+    [`메일 주소(${addresses.join(', ')})`, t => known(t).some(e => addresses.includes(e))],
+    [`메일 도메인(${domains.join(', ')})`, t => known(t).some(e => domains.includes(emailDomain(e)))],
+    ['회사 이름', t => (t.company.length >= 2 && subject.includes(t.company)) || (t.company.length >= 3 && text.includes(t.company))],
+  ];
+  let left = null;
+  for (const [source, match] of steps) {
+    const hit = (left || tests).filter(match);
+    if (hit.length === 1) {
+      // 같은 회사의 새 시험이 아직 번호 없이 있으면 그쪽 메일일 수 있음
+      if (hit[0].company && rows.some(t => !t.testNumber && t.company === hit[0].company)) {
+        return { testNumber: null, candidates: [hit[0].testNumber], reason: '같은 회사의 시험번호 없는 행이 있음' };
+      }
+      return { testNumber: hit[0].testNumber, source };
+    }
+    if (hit.length > 1) left = hit;
+  }
+  return { testNumber: null, candidates: (left || []).map(t => t.testNumber), reason: left ? '맞는 진행 건이 여러 개' : '시험번호 후보 없음' };
 }
 
 function escapeRegExp(s) {

@@ -41,6 +41,9 @@ function runAll() {
     const todoSheet = ensureTodoSheet(ss, writer.dryRun);
     if (!queueSheet || !todoSheet) return;
 
+    // v2.3: 사람이 시험번호를 넣은 착수 행을 착수 메일 기록과 연결
+    linkInitiationRows(masterSheet, headers, writer, history);
+
     // B2: 사람·ATDT 가 확인 큐에서 정한 것을 먼저 반영 (onEdit 를 놓친 것 포함)
     applyQueueDecisions(queueSheet, masterSheet, colMap, writer, ss, history);
 
