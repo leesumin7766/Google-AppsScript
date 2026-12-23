@@ -11,13 +11,16 @@ function parseBasicInfo(subject, sender, body, testNumber) {
   if (companyMatch) company = companyMatch[1].trim(); 
 
   // 발신자 이름 및 이메일 추출
-  let name = sender;
+  let name = String(sender || '').trim();
   let email = "";
   const senderMatch = sender.match(/(.*?)\s*<(.+?)>/);
   if (senderMatch) {
     name = senderMatch[1].replace(/["'\\]/g, "").trim();   // 따옴표를 이스케이프한 이름(\"홍길동\")의 \ 도 지움
     email = senderMatch[2].trim();
   }
+  // v2.2: 발신자 이름이 메일 주소나 회사 이름이면 본문에서 사람 이름을 찾습니다 ("가나다연구소 홍길동입니다", "홍길동 드림")
+  if (name.includes('@')) { email = email || name; name = ''; }
+  if (!/^[가-힣]{2,4}$/.test(name)) name = findPersonName(body, [company, name]) || name;
 
   // 연락처: 번호는 시트에 남기지 않고 자리만 표시합니다 (D2: 마스터 2행과 같은 ***-****-****)
   let phone = "";
@@ -33,14 +36,16 @@ function parseBasicInfo(subject, sender, body, testNumber) {
   const titleRegex = new RegExp(escapeRegExp(name) + "\\s*(" + TITLE_WORDS + ")", "gi");
   const titles = [];
   let tm;
-  while ((tm = titleRegex.exec(body)) !== null) titles.push(tm[1]);
+  while (name && (tm = titleRegex.exec(body)) !== null) titles.push(tm[1]);
   if (titles.length) {
     title = titles.sort((a, b) => b.length - a.length)[0];
   } else {
     // 발신자 이름과 붙어있지 않고 서명 등에 단독 기재된 경우 대비
-    const altTitleMatch = body.match(new RegExp("([가-힣]{2,4})\\s+(" + TITLE_WORDS + ")"));
+    // v2.2: "최시험 책임님" 처럼 받는 사람을 부르는 말은 발신자의 직급이 아님. 이름을 알면 다른 사람의 직급을 붙이지 않음
+    const altTitleMatch = name && /^[가-힣]{2,4}$/.test(name) ? null
+      : body.match(new RegExp("([가-힣]{2,4})\\s+(" + TITLE_WORDS + ")(?!\\s*님|[가-힣])"));
     if (altTitleMatch) {
-      if (!name || name.includes("@")) name = altTitleMatch[1];
+      if (!name) name = altTitleMatch[1];
       title = altTitleMatch[2];
     }
   }
@@ -63,21 +68,36 @@ function parseBasicInfo(subject, sender, body, testNumber) {
   return { '년도': year, '기업명': company, '담당자': managerInfo };
 }
 
+// 업체 메일 본문에서 보낸 사람 이름. 회사 이름 뒤의 "○○○입니다" 또는 맺음말 "○○○ 드림" 만 봅니다. 없으면 '' (순수 함수)
+function findPersonName(body, companies) {
+  const names = companies.map(normalizeCompanyName).filter(n => n.length >= 2);
+  const isCompany = n => names.some(c => c.includes(n));
+  const lines = String(body || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  for (const l of lines.slice(0, 5)) {
+    const m = l.match(new RegExp('^(.*?)\\s([가-힣]{2,4})\\s*(?:' + TITLE_WORDS + ')?\\s*입니다'));
+    if (m && names.some(c => normalizeCompanyName(m[1]).includes(c)) && !isCompany(m[2])) return m[2];
+  }
+  for (const l of lines) {
+    const m = l.match(/^([가-힣]{2,4})\s*(?:드림|올림|배상)\.?$/);
+    if (m && !isCompany(m[1])) return m[1];
+  }
+  return '';
+}
+
 // A6: 시험번호의 두 자리 년도 → 4자리 (시험번호가 없으면 빈칸)
 function yearFromTestNumber(testNumber) {
   const m = String(testNumber || '').match(/-(\d{2})-/);
   return m ? 2000 + Number(m[1]) : '';
 }
 
-// 2. 신규 착수 메일 내용 파싱 (기존 로직 유지)
-function parseInitiationEmail(sender, body, date) {
+// 2. 신규 착수 메일 내용 파싱
+// v2.2: 시험안내일은 여기서 정하지 않습니다 (시험안내일 = "GS시험 일정 안내" 메일을 보낸 날, parseMasterFacts)
+function parseInitiationEmail(sender, body, date, subject) {
+  body = String(body || '').replace(/\*/g, '');   // 굵은 글씨는 텍스트 본문에 *로 남음
   // 상담자: 한글과 공백만 남긴 후 첫 번째 단어(이름)만 추출 (직급, 센터 등 제거)
   let rawCounselor = sender.split('<')[0].replace(/[^가-힣\s]/g, "").trim();
   let counselor = rawCounselor.split(/\s+/)[0]; 
   
-  // 시험안내일 (메일 수신일)
-  let infoDate = Utilities.formatDate(date, "Asia/Seoul", "yyyy-MM-dd");
-
   // 시험시작일 및 WD 추출
   let startDate = "";
   let wd = "";
@@ -91,22 +111,94 @@ function parseInitiationEmail(sender, body, date) {
     if (altMatch) startDate = `${altMatch[1]}-${altMatch[2].padStart(2, '0')}-${altMatch[3].padStart(2, '0')}`;
   }
 
-  // 시험원 추출
-  let testers = [];
-  const testerRegex = /([가-힣]{2,4})\s*(책임|전임|선임|수석)/g;
-  let match;
-  while ((match = testerRegex.exec(body)) !== null) {
-    if (!counselor.includes(match[1])) testers.push(match[1]); 
+  // 시험원 추출: "최시험 책임연구원(PL), 메일, 전화" 목록이 있으면 그것만, 없으면 이름+직급
+  let testers = parseTesters(body);
+  if (!testers.length) {
+    const testerRegex = /([가-힣]{2,4})\s*(책임|전임|선임|수석)/g;
+    let match;
+    while ((match = testerRegex.exec(body)) !== null) {
+      if (!counselor.includes(match[1]) && !testers.includes(match[1])) testers.push(match[1]);
+    }
   }
 
-  return {
+  const end = parseScheduleDates(body, date, subject).dates.find(d => d.colName === '시험종료일');
+  const out = {
     '상담자': counselor,
-    '시험안내일': infoDate,
     '시험시작일': startDate,
-    'WD': wd,
+    'WD': wd || parseWorkingDays(body, date),
     '시험원': testers.join('\n'), 
     '상태': '접수'
   };
+  const company = parseCompanyFromInitiation(subject, body), product = parseProductName(body);
+  if (company) out['기업명'] = company;
+  if (product) out['제품명'] = product;
+  if (end) out['시험종료일'] = end.value;
+  return out;
+}
+
+// 착수 메일의 기업명: 제목 "… 시작 안내 - 주식회사 가나다" 또는 본문 "안내 드린대로 주식회사 가나다에서 신청하신". 없으면 ''
+function parseCompanyFromInitiation(subject, body) {
+  const tail = (String(subject || '').split(/시작\s*안내/)[1] || '').replace(CONFIG.TEST_NUM_REGEX, '').replace(/^[\s\-_:,[\]]+|[\s\]]+$/g, '');
+  if (tail) return tail.split(/[,\]]/)[0].trim();
+  const m = String(body || '').match(/안내\s*드린\s*대로\s*([^\n,.]{2,30}?)에서\s*신청하신/);
+  return m && !/^귀사/.test(m[1].trim()) ? m[1].trim() : '';
+}
+
+// ---------------------------------------------------------------------------
+// 일정 말고 TTA 메일에 적힌 마스터 값 (v2.2). 순수 함수. 적혀 있지 않으면 그 키가 없습니다.
+//   시험안내일: 업체에 시험 일정을 안내한 날 (isScheduleNoticeMail) / WD: 기간·시작일 줄의 WD / 시험원: [시험담당자] 목록 / 제품명: "귀사의 '○○ v1.0' GS 시험이"
+// ---------------------------------------------------------------------------
+const FACT_COLUMNS = ['시험안내일', 'WD', '시험원', '제품명'];
+function parseMasterFacts(body, mailDate, subject) {
+  const out = {};
+  if (isScheduleNoticeMail(subject, body, mailDate)) out['시험안내일'] = kstYmd(mailDate);
+  const wd = parseWorkingDays(body, mailDate), testers = parseTesters(body), product = parseProductName(body);
+  if (wd) out['WD'] = Number(wd);
+  if (testers.length) out['시험원'] = testers.join('\n');
+  if (product) out['제품명'] = product;
+  return out;
+}
+
+// "GS시험 일정 안내", 또는 결함리포트·패치 일정이 함께 적힌 "시험 시작 안내" (v2.3). 회신·전달, "인증 시작 안내"(착수), "패치 일정 안내" 는 아님
+function isScheduleNoticeMail(subject, body, mailDate) {
+  const s = compactLine(subject);
+  if (/^(re|fwd?|전달)\s*:/i.test(String(subject || '').trim())) return false;
+  if (/GS시험일정안내/i.test(s)) return true;
+  return /시험시작안내/.test(s) && parseScheduleDates(body, mailDate, subject).dates.some(d => /^[123]차결함$|^패치$/.test(d.colName));
+}
+
+// "12/16(수)~01/05(화) 13WD" · "12월 15일(화)부터 총 13일 동안" · "시작일 : 2026년 10월 7일(수) , 25WD". 서로 다른 값이 있으면 '' (추측하지 않음)
+function parseWorkingDays(body, mailDate) {
+  const found = [];
+  String(body || '').split(/\r?\n/).forEach(line => {
+    const s = compactLine(line);
+    if (/연장|추가|기존|당초/.test(s) || !findScheduleDates(s, mailDate).length) return;
+    const m = s.match(/부터총?(\d{1,3})(?:일|WD)(?:동안|간)/i) || (/~|부터|시작일|시험기간/.test(s) ? s.match(/(?:^|\D)(\d{1,3})WD/i) : null);
+    if (m && Number(m[1]) > 0 && !found.includes(String(Number(m[1])))) found.push(String(Number(m[1])));
+  });
+  return found.length === 1 ? found[0] : '';
+}
+
+// "- 최시험 책임(PL), 010-…, 메일" · "이시험 전임연구원, 메일, 전화". 이름만, 적힌 순서대로
+function parseTesters(body) {
+  const out = [];
+  const re = /([가-힣]{2,4})\s*(?:책임|전임|선임|수석)(?:연구원)?\s*(?:\(\s*PL\s*\))?\s*,\s*(?=[\d*]{2,3}[-*.]|[A-Za-z0-9._%+-]+@)/g;
+  let m;
+  while ((m = re.exec(String(body || '').replace(/\*(?!\*)/g, ''))) !== null) if (!out.includes(m[1])) out.push(m[1]);
+  return out;
+}
+
+function parseProductName(body) {
+  const m = String(body || '').replace(/\*/g, '').match(/귀사의\s*['"‘“「『]\s*([^'"’”」』\n]{2,80}?)\s*['"’”」』]\s*(?:에\s*대한\s*|의\s*)?GS\s*시험/);
+  return m ? m[1] : '';
+}
+
+// 같은 값인지 비교하고 일정이력에 남길 글자. WD 는 "13WD"(숫자만 쓰면 시트가 날짜로 바꿀 수 있음), 시험원은 순서와 관계없이
+function factText(colName, v) {
+  if (v === null || v === undefined || String(v).trim() === '') return '';
+  if (colName === 'WD') return `${String(v).trim().replace(/\s*WD$/i, '')}WD`;
+  if (colName === '시험원') return String(v).split(/[\n,]/).map(s => s.trim()).filter(Boolean).sort().join(', ');
+  return normalizeYmd(v) || String(v).trim();
 }
 
 // 4번 패치: 전화번호 마스킹 (PII 보호)
@@ -309,6 +401,7 @@ function splitScheduleLines(body, mailDate) {
 // 전각 → 반각, 보이지 않는 글자·공백 제거, 물결표·줄표 통일. 숫자 사이의 공백은 한 칸 남깁니다 ("12/22 1차" 가 "12/221차" 로 붙지 않게)
 function compactLine(text) {
   return String(text || '').normalize('NFKC')
+    .replace(/\*/g, '')   // 굵은 글씨: "*12월 15일(화)*부터 총 13일"
     .replace(/[\u00AD\u200B-\u200F\u2060\uFEFF]/g, '')
     .replace(/\s+/g, (sp, i, all) => (/\d/.test(all[i - 1] || '') && /\d/.test(all[i + sp.length] || '') ? ' ' : ''))
     .replace(/[\u223C\u301C\u02DC]/g, '~')
@@ -391,7 +484,7 @@ function parseCompanyFromStartSubject(subject, testNumber) {
   const m = s.match(new RegExp(escapeRegExp(testNumber), 'i'));
   if (!m) return '';
   const rest = s.slice(m.index + m[0].length);
-  return rest.split(/,|\s-\s/)[0].trim();
+  return rest.split(/,|\s-\s|\s+GS\s*시험/)[0].trim();
 }
 
 // 기업명 비교용: ㈜ · (주) · 주식회사 · 공백 · 쉼표 를 빼고 소문자로 (순수 함수)

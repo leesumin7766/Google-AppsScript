@@ -40,7 +40,7 @@ test('parseInitiationEmail: 착수 메일에서 상담자·날짜·WD·시험원
   const m = F.MAIL.init1;
   const r = flow.parseInitiationEmail(m.from, m.body, new Date(m.date));
   assert.deepStrictEqual({ ...r }, {
-    상담자: '김상담', 시험안내일: '2026-11-05', 시험시작일: '2026-11-10', WD: '20', 시험원: '이시험\n박시험', 상태: '접수',
+    상담자: '김상담', 시험시작일: '2026-11-10', WD: '20', 시험원: '이시험\n박시험', 상태: '접수',
   });
 });
 
@@ -624,7 +624,7 @@ test('[A3] 후보가 없거나(공용 메일) 여러 개면 할 일(시험번호
   assert.strictEqual(f.fetches.length, 0);
 });
 
-test('[A4] 내가 보낸 메일이면 STEP A(년도·기업명·담당자)를 건너뜀', () => {
+test('[A4] 내가 보낸 메일이면 담당자는 비워 두고, 제목의 기업명만 채움', () => {
   const { flow, master } = setup({
     master: F.makeMaster({ rows: [progressRow()] }),
     gsThreads: [fakeThread('th1', [Object.assign({}, F.MAIL.progress1, { from: `이시험 <${F.MY_EMAIL.toUpperCase()}>` })])],
@@ -632,7 +632,7 @@ test('[A4] 내가 보낸 메일이면 STEP A(년도·기업명·담당자)를 �
   });
   flow.runProgressCheck();
   assert.strictEqual(master.get(3, F.col('담당자')), '');
-  assert.strictEqual(master.get(3, F.col('기업명')), '');
+  assert.strictEqual(master.get(3, F.col('기업명')), '가나다소프트');
 });
 
 test('[A5] 이름에 정규식 특수문자가 있어도 멈추지 않음', () => {
@@ -1062,7 +1062,7 @@ test('[행없음] 나중에 행이 생기면 정상 처리하고, 같은 처리�
   assert.strictEqual(queueRows(ss.getSheetByName('확인 큐')).length, 0);
 });
 
-test('[내부] @tta.or.kr 동료 메일은 STEP A(담당자·기업명)를 건너뛰고, LLM 에는 업체 메일로 보냄', () => {
+test('[내부] @tta.or.kr 동료 메일은 담당자를 채우지 않고(기업명은 제목에서), LLM 에는 업체 메일로 보냄', () => {
   const { flow, master } = setup({
     master: F.makeMaster({ rows: [progressRow()] }),
     gsThreads: [fakeThread('th1', [Object.assign({}, F.MAIL.progress1, { from: '동료 <colleague@tta.or.kr>' })])],
@@ -1070,7 +1070,7 @@ test('[내부] @tta.or.kr 동료 메일은 STEP A(담당자·기업명)를 건�
   });
   flow.runProgressCheck();
   assert.strictEqual(master.get(3, F.col('담당자')), '');
-  assert.strictEqual(master.get(3, F.col('기업명')), '');
+  assert.strictEqual(master.get(3, F.col('기업명')), '가나다소프트');
   // 시스템 프롬프트(systemInstruction) 안에 있으므로 전체 payload 에서 찾습니다
   const payload = flow.fetches.filter(x => x.url.includes('generativelanguage')).pop().options.payload;
   assert.ok(payload.includes('발신자 구분: 업체'), 'callGeminiAPI 에는 isMyEmail 그대로(내부 메일도 업체로)');
@@ -1563,6 +1563,228 @@ test('[v2.1] DRY_RUN 이면 일정이력 탭을 만들지도 쓰지도 않음', 
   flow.runAll();
   assert.strictEqual(ss.getSheetByName('일정이력'), null);
   assert.ok(simObjs(ss).some(r => r.탭 === '일정이력'));
+});
+
+// =========================================================================
+// v2.2: 일정 말고 다른 칸, 할 일 기한
+// =========================================================================
+const FULL = F.REAL_MAIL.full;
+// 착수 → 시작 안내 → 일정 안내 → 업체 회신 → 1차 송부. o.row() = 3행에서 값이 있는 칸 전부
+const fullFlow = (rows) => {
+  const master = F.makeMaster({ rows: rows || [] }), ss = F.makeSpreadsheet(F.COPY_ID, master);
+  const o = { ss, master, init: [], gs: [], reply: llm({ 요약: null }) };
+  o.run = () => {
+    o.flow = loadFlow({ props: { GEMINI_API_KEY: 'k', SPREADSHEET_ID: F.COPY_ID }, spreadsheets: { [F.COPY_ID]: ss }, initThreads: o.init, gsThreads: o.gs, llmResponse: o.reply });
+    o.flow.runAll();
+    return o;
+  };
+  o.start = m => { o.init.push(fakeThread('i', [m])); return o.run(); };
+  o.receive = (m, todos) => { o.reply = llm({ 요약: null, 할일: todos || [] }); o.gs.unshift(fakeThread('t-' + m.id, [m])); return o.run(); };
+  o.row = r => Object.fromEntries(F.MASTER_HEADERS.map((h, i) => [h.split('(')[0].trim(), master.get(r || 3, i + 1)]).filter(([, v]) => v !== '')
+    .map(([k, v]) => [k, o.flow.normalizeYmd(v) || String(v)]));
+  o.todos = () => (ss.getSheetByName('할 일').data.slice(1)).map(t => [t[2], o.flow.normalizeYmd(t[3]) || '', t[6]].join('|'));
+  o.queues = () => queueRows(ss.getSheetByName('확인 큐'));
+  return o;
+};
+
+test('[v2.2] 착수부터 1차 송부까지: 마스터 행의 모든 칸이 메일과 같고, 확인 큐·다른 행은 없음', () => {
+  const o = fullFlow().start(FULL.init);
+  assert.deepStrictEqual(o.row(), { 상태: '접수', 상담자: '박상담', 시험원: '이시험\n김시험', WD: '10', 시험시작일: '2026-12-01', 시험종료일: '2026-12-14', 제품명: '모바일 알림 시스템 v1.0' });
+  o.receive(FULL.start);
+  assert.deepStrictEqual(o.row(), { 상태: '접수', 상담자: '박상담', 시험원: '이시험\n정시험\n김시험', WD: '10', 시험시작일: '2026-12-01', 시험종료일: '2026-12-14', 제품명: '모바일 알림 시스템 v1.0',
+    년도: '2026', 시험번호: 'TTA-26-00109', 기업명: '㈜하늘바다소프트' });
+  o.receive(FULL.notice).receive(FULL.reply).receive(FULL.first);
+  assert.deepStrictEqual(o.row(), { 상태: '접수', 상담자: '박상담', 시험원: '이시험\n정시험\n김시험', WD: '11', 시험시작일: '2026-12-02', 시험종료일: '2026-12-16', 제품명: '모바일 알림 시스템 v1.0',
+    년도: '2026', 시험번호: 'TTA-26-00109', 기업명: '㈜하늘바다소프트', 시험안내일: '2026-12-01', 담당자: '홍길동\nskysea@naver.example\n***-****-****',
+    '1차결함': '2026-12-03', '2차결함': '2026-12-09', 패치: '2026-12-11' });
+  assert.deepStrictEqual(o.row(4), {});
+  assert.strictEqual(o.queues().length, 0);
+});
+
+test('[v2.2] 시험안내일은 처음 "GS시험 일정 안내" 를 보낸 날. 회신·패치 일정 안내·착수·시작 안내로는 정하지 않음', () => {
+  const flow = loadFlow(), d = new Date('2026-12-17T16:29:00+09:00');
+  const at = s => flow.parseMasterFacts('본문', d, s)['시험안내일'];
+  assert.strictEqual(at('[TTA] TTA-26-00101 가나다, GS시험 일정 안내'), '2026-12-17');
+  assert.strictEqual(at('[TTA] TTA-26-00101 가나다 GS시험 일정 안내'), '2026-12-17');
+  ['Re: [TTA] TTA-26-00101 가나다, GS시험 일정 안내', 'Fwd: [TTA] TTA-26-00101 가나다, GS시험 일정 안내', '[TTA] TTA-26-00101 가나다, 패치 일정 안내',
+    '[TTA] TTA-26-00101 가나다, GS시험 시작 안내', '[TTA] GS 시험 인증 시작 안내'].forEach(s => assert.strictEqual(at(s), undefined, s));
+  const o = fullFlow().receive(FULL.start).receive(FULL.notice);
+  o.receive(Object.assign({}, FULL.notice, { id: 'again', date: '2026-12-05T10:00:00+09:00' }));
+  assert.strictEqual(o.row()['시험안내일'], '2026-12-01');
+});
+
+test('[v2.2] 사람이 넣은 WD·시험원·제품명·담당자는 덮어쓰지 않고, 다르면 할 일로 알림', () => {
+  const o = fullFlow([{ 시험번호: 'TTA-26-00109', 상태: '진행', 기업명: '하늘바다', WD: 99, 시험원: '최사람', 제품명: '사람이 적은 제품', 담당자: '사람이 적은 담당자', 시험안내일: F.kstDate('2026-11-30') }]);
+  o.receive(FULL.start).receive(FULL.notice).receive(FULL.reply);
+  const r = o.row();
+  assert.deepStrictEqual([r.기업명, r.WD, r.시험원, r.제품명, r.담당자, r.시험안내일], ['하늘바다', '99', '최사람', '사람이 적은 제품', '사람이 적은 담당자', '2026-11-30']);
+  assert.ok(o.todos().some(t => t.startsWith('WD 확인: 시트 99WD / 메일 11WD')), o.todos().join('\n'));
+  assert.ok(o.todos().some(t => t.startsWith('시험원 확인: 시트 최사람')), o.todos().join('\n'));
+});
+
+test('[v2.2] 한 메일에서 할 일을 여러 번 넣어도 ID 가 겹치지 않음 (시트에 이미 있는 ID 포함)', () => {
+  const flow = loadFlow(), used = new Set(['T-m1-1']);
+  const ids = ['가', '나', '다'].map(c => flow.buildTodoRows([{ 내용: c, 기한: null }], 'TTA-26-00001', 'm1', 'now', used)[0][0]);
+  assert.deepStrictEqual(ids, ['T-m1-2', 'T-m1-3', 'T-m1-4']);
+  const sheet = { getLastRow: () => 2, getRange: (r, c, n, w) => ({ getValues: () => [['T-m2-1', 'TTA-26-00001', '가', '', 'm2', '', '신규'].slice(c - 1, c - 1 + w)] }) };
+  const keys = flow.readTodoKeys(sheet);
+  assert.strictEqual(flow.buildTodoRows([{ 내용: '가', 기한: null }], 'TTA-26-00001', 'm2', 'now', keys).length, 0);
+  assert.strictEqual(flow.buildTodoRows([{ 내용: '나', 기한: null }], 'TTA-26-00001', 'm2', 'now', keys)[0][0], 'T-m2-2');
+});
+
+// ---- v2.3: 시험번호를 사람이 직접 넣는 흐름, 번호 없는 업체 메일 ----
+const NUM_COL = F.MASTER_HEADERS.indexOf('시험번호') + 1;
+const vendor = o => Object.assign({ id: 'v1', subject: '제품 설치 일정 문의', from: '홍길동 <hong@skysea.example>', to: F.MY_EMAIL, date: '2026-12-03T09:00:00+09:00', body: '안녕하세요.\n설치 일정 문의드립니다.' }, o);
+
+test('[v2.3] 착수 행에 번호를 직접 넣어도 이후 메일의 변경이 반영됨 (자동으로 채운 때와 같은 결과)', () => {
+  const auto = fullFlow().start(FULL.init).receive(FULL.start).receive(FULL.notice);
+  const typed = fullFlow().start(FULL.init);
+  typed.master.set(3, NUM_COL, 'tta-26-00109');
+  typed.receive(FULL.start).receive(FULL.notice);
+  assert.deepStrictEqual(Object.assign(typed.row(), { 시험번호: 'TTA-26-00109' }), auto.row());
+  assert.strictEqual(typed.queues().length + typed.todos().length, 0);
+});
+
+test('[v2.3] 일정 안내가 온 뒤에 번호를 넣으면: 밀린 메일이 반영되고 "마스터에 행 추가" 할 일이 닫힘', () => {
+  const o = fullFlow().start(FULL.init).receive(FULL.notice);
+  assert.ok(o.todos()[0].startsWith('마스터에 행 추가: TTA-26-00109') && o.todos()[0].endsWith('신규'));
+  o.master.set(3, NUM_COL, 'TTA-26-00109');
+  o.run();
+  const r = o.row();
+  assert.deepStrictEqual([r.시험시작일, r.시험종료일, r.WD, r.시험안내일], ['2026-12-02', '2026-12-16', '11', '2026-12-01']);
+  assert.deepStrictEqual(o.todos().map(t => t.split('|').pop()), ['무시']);
+  assert.strictEqual(o.queues().length, 0);
+});
+
+test('[v2.3] 번호를 넣으면서 사람이 고친 칸은 메일이 덮어쓰지 않음', () => {
+  const o = fullFlow().start(FULL.init);
+  o.master.set(3, NUM_COL, 'TTA-26-00109');
+  o.master.set(3, F.MASTER_HEADERS.indexOf('시험원') + 1, '최사람');
+  o.receive(FULL.start).receive(FULL.notice);
+  assert.strictEqual(o.row().시험원, '최사람');
+  assert.strictEqual(o.row().WD, '11');
+});
+
+test('[v2.3] 시작일·WD 가 같은 착수 행이 둘이고 하나만 번호가 있으면 시험원으로 가리고, 못 가리면 연결하지 않음', () => {
+  const mk = tester => { const flow = loadFlow(), rec = [];
+    const h = flow.openScheduleHistory(F.makeSpreadsheet(F.COPY_ID, F.makeMaster({ rows: [] })), { dryRun: false, appendRow: (s, r) => rec.push(r) });
+    const base = { mailDate: new Date('2026-11-16T10:00:00+09:00'), kind: '메일', testNumber: '착수:aBc', msgId: 'aBc' };
+    [['시험시작일', '2026-12-01'], ['WD', '10WD'], ['시험원', '김시험']].forEach(([colName, value]) => h.record(Object.assign({ colName, value }, base)));
+    const rows = [{ 시험번호: 'TTA-26-00109', 시험시작일: '2026-12-01', WD: 10, 시험원: tester, 상태: '접수' }, { 시험번호: '', 시험시작일: '2026-12-01', WD: 10, 시험원: '김시험', 상태: '접수' }];
+    return [h.adoptAll(rows), h.adoptAll([Object.assign({}, rows[0], { 시험원: '김시험' })]), h.adoptAll([rows[0]]), h.testOfMail('aBc')]; };
+  assert.deepStrictEqual(mk('이시험'), [0, 1, 0, 'TTA-26-00109']);
+  assert.deepStrictEqual(mk('김시험'), [0, 1, 0, 'TTA-26-00109']);
+});
+
+test('[v2.3] 번호 없는 업체 메일: 인용문의 번호, 내가 보냈던 주소(naver 포함), 회사 이름으로 찾음', () => {
+  const rows = [{ 시험번호: 'TTA-26-00109', 상태: '진행', 기업명: '㈜하늘바다소프트' }, { 시험번호: 'TTA-26-00110', 상태: '진행', 기업명: '가나다' }];
+  const found = (...mails) => { const o = fullFlow(rows); mails.forEach(m => o.receive(m)); return [o.row(3), o.row(4)].map(r => !!r.진행상황 || !!r.담당자); };
+  assert.deepStrictEqual(found(vendor({ body: '확인했습니다.\n\n-----Original Message-----\nFrom: 나\nSubject: [TTA] TTA-26-00109 일정' })), [true, false]);
+  assert.deepStrictEqual(found(Object.assign({}, FULL.notice, { to: 'skysea@naver.com' }), vendor({ from: 'skysea@naver.com' })), [true, false]);
+  assert.deepStrictEqual(found(vendor({ subject: '[하늘바다소프트] 제품 설치 및 설명', from: 'a@naver.com' })), [true, false]);
+  assert.deepStrictEqual(found(vendor({ body: '안녕하세요. 주식회사 하늘바다소프트 홍길동입니다.\n문의드립니다.', from: 'a@naver.com' })), [true, false]);
+  assert.deepStrictEqual(found(vendor({ from: 'a@naver.com' })), [false, false]);
+});
+
+test('[v2.3] 같은 업체의 시험이 둘이거나 번호 없는 새 행이 있으면 고르지 않음', () => {
+  const flow = loadFlow(), colMap = { 시험번호: 1, 상태: 2, 기업명: 3, 담당자: 4 };
+  const find = (rows, over) => flow.resolveTestNumber(Object.assign({ subject: '[가나다] 문의', from: 'kim@ganada.example', to: '', body: '문의', colMap, masterValues: [[], []].concat(rows) }, over));
+  const A = ['TTA-26-00001', '진행', '㈜가나다', 'kim@ganada.example'], B = ['TTA-26-00002', '진행', '가나다', 'lee@ganada.example'];
+  assert.strictEqual(find([A]).testNumber, 'TTA-26-00001');
+  assert.strictEqual(find([A, B]).testNumber, 'TTA-26-00001');                                      // 보낸 사람이 한쪽 담당자
+  assert.deepStrictEqual(Array.from(find([A, B], { from: 'new@ganada.example' }).candidates), ['TTA-26-00001', 'TTA-26-00002']);
+  assert.strictEqual(find([A, B], { from: 'new@ganada.example', body: 'TTA-26-00002 문의' }).testNumber, 'TTA-26-00002');
+  assert.strictEqual(find([A, ['', '접수', '가나다', '']]).testNumber, null);
+  assert.strictEqual(find([A, ['TTA-26-00002', '종료', '가나다', '']]).testNumber, 'TTA-26-00001');
+  assert.strictEqual(find([A], { subject: '문의', from: 'x@other.example', body: 'TTA-26-99999 와 관련하여' }).testNumber, null);  // 마스터에 없는 번호
+});
+
+test('[v2.3] 못 찾은 업체 메일은 다시 찾고, 찾으면 "시험번호 확인" 할 일이 닫힘. 그 전에는 다시 쌓이지 않음', () => {
+  const o = fullFlow([{ 상태: '접수', 기업명: '하늘바다소프트' }]).receive(vendor({ subject: '[하늘바다소프트] 제품 설치' }));
+  o.run();
+  assert.deepStrictEqual(o.todos().map(t => t.split('|').pop()), ['신규']);
+  assert.strictEqual(o.ss.getSheetByName('처리로그').data.filter(r => r[0] === 'v1').length, 1);
+  o.master.set(3, NUM_COL, 'TTA-26-00109');
+  o.run();
+  assert.ok(o.row().담당자.includes('hong@skysea.example'));
+  assert.deepStrictEqual(o.todos().map(t => t.split('|').pop()), ['무시']);
+  assert.strictEqual(o.ss.getSheetByName('처리로그').data.filter(r => r[0] === 'v1').length, 1);
+  assert.ok(o.ss.getSheetByName('처리로그').data.find(r => r[0] === 'v1')[3] === '완료');
+});
+
+test('[v2.3] 시험안내일: 결함리포트·패치 일정이 적힌 "시험 시작 안내" 도 인정. 시작일만 있으면 아님', () => {
+  const flow = loadFlow(), d = new Date('2026-12-17T16:29:00+09:00');
+  const at = (s, b) => flow.parseMasterFacts(b, d, s)['시험안내일'];
+  const plan = '12/21(월)~01/05(화) 11WD\n[시험일정(예정)]\n- 12/24(목) : 1차 결함리포트 발송\n- 12/30(수) : 패치';
+  assert.strictEqual(at('[TTA] TTA-26-00101 가나다, GS시험 시작 안내', plan), '2026-12-17');
+  assert.strictEqual(at('[TTA] TTA-26-00101 가나다, GS시험 시작 안내', 'GS시험이 12월 21일(월)부터 총 11일 동안 진행될 예정입니다.'), undefined);
+  assert.strictEqual(at('[TTA] GS 시험 인증 시작 안내 - TTA-26-00101, 가나다', plan), undefined);
+  assert.strictEqual(at('Re: [TTA] TTA-26-00101 가나다, GS시험 시작 안내', plan), undefined);
+  assert.strictEqual(at('[TTA] TTA-26-00101 가나다, 1차 결함리포트 송부', plan), undefined);
+});
+
+test('[v2.3] "WD 확인" 할 일은 시트를 메일 값으로 고치면 닫힘', () => {
+  const o = fullFlow([{ 시험번호: 'TTA-26-00109', 상태: '진행', 기업명: '하늘바다소프트', WD: 99 }]).receive(FULL.notice);
+  assert.ok(o.todos()[0].startsWith('WD 확인') && o.todos()[0].endsWith('신규'));
+  o.master.set(3, F.MASTER_HEADERS.indexOf('WD') + 1, 11);
+  o.run();
+  assert.ok(o.todos()[0].endsWith('무시'));
+});
+
+test('[v2.2] 메일에서 온 WD 를 사람이 고치면 다음 메일이 되돌리지 않음', () => {
+  const o = fullFlow().receive(FULL.start);
+  o.master.set(3, F.col('WD'), 12);
+  o.receive(FULL.notice);
+  assert.strictEqual(o.row().WD, '12');
+});
+
+test('[v2.2] 업체 메일의 WD·제품명·시험원은 쓰지 않음', () => {
+  const o = fullFlow([{ 시험번호: 'TTA-26-00109', 상태: '진행' }]);
+  o.receive(Object.assign({}, FULL.start, { id: 'v', subject: 'Re: ' + FULL.start.subject, from: '홍길동 <h@skysea.example>' }));
+  assert.deepStrictEqual([o.row().WD, o.row().시험원], [undefined, undefined]);
+});
+
+test('[v2.2] 착수 행 찾기: 같은 시작일·WD 가 두 행이거나 시험원이 겹치지 않으면 새 행', () => {
+  const two = fullFlow().start(FULL.init).start(Object.assign({}, FULL.init, { id: 'full-0b' })).receive(FULL.start);
+  assert.strictEqual(two.row(5).시험번호, 'TTA-26-00109');
+  assert.strictEqual(two.row(3).시험번호, undefined);
+  const other = fullFlow().start(Object.assign({}, FULL.init, { body: FULL.init.body.replace('이시험', '남시험').replace('김시험', '북시험') })).receive(FULL.start);
+  assert.strictEqual(other.row(3).시험번호, undefined);
+  assert.strictEqual(other.row(4).시험번호, 'TTA-26-00109');
+});
+
+test('[v2.2] 예전 착수 형식: 시작일 줄의 WD, 한 줄에 이어 쓴 시험원, 본문의 기업명', () => {
+  const r = loadFlow().parseInitiationEmail('최상담 책임 <c@tta.or.kr>', '안녕하십니까. 유선상 안내 드린대로 주식회사 가나다에서 신청하신 GS시험이 2026년 11월 10일(화)에 착수됩니다.\n' +
+    '시험 담당자는 다음과 같습니다. 이시험 책임연구원(PL), a@tta.or.kr, 010-1111-2222 김시험 전임연구원, b@tta.or.kr, 010-3333-4444\n시 작 일 : 2026년 11월 10일(화) , 50WD',
+    new Date('2026-10-30T10:00:00+09:00'), '[TTA] GS 시험 인증 시작 안내');
+  assert.deepStrictEqual({ ...r }, { 상담자: '최상담', 시험시작일: '2026-11-10', WD: '50', 시험원: '이시험\n김시험', 상태: '접수', 기업명: '주식회사 가나다' });
+  assert.strictEqual(loadFlow().parseCompanyFromInitiation('[TTA] GS 시험 인증 시작 안내 - 주식회사 가나다', ''), '주식회사 가나다');
+});
+
+test('[v2.2] 담당자: 회사 이름·메일 주소로 보낸 메일은 본문의 이름, 받는 사람을 부른 직급은 쓰지 않음', () => {
+  const who = (from, body) => loadFlow().parseBasicInfo('Re: [TTA] TTA-26-00109 ㈜하늘바다소프트, 문의', from, body).담당자;
+  assert.strictEqual(who('하늘바다소프트 <a@v.example>', '안녕하세요.\n㈜하늘바다소프트 홍길동입니다.\n회신드립니다.'), '홍길동\na@v.example');
+  assert.strictEqual(who('a@v.example', '안녕하세요, 김시험 책임님.\n확인 요청입니다.\n홍길동 드림'), '홍길동\na@v.example');
+  assert.strictEqual(who('a@v.example', '안녕하세요, 김시험 책임님.\n확인 요청입니다.'), 'a@v.example');
+  assert.strictEqual(who('홍길동 <a@v.example>', '수신: TTA 최시험 책임님\n안녕하세요.'), '홍길동\na@v.example');
+});
+
+test('[v2.2] 일정이 바뀌면 할 일 기한도 바뀌고, 겹치거나 이미 보낸 항목은 무시. 다른 할 일은 그대로', () => {
+  const o = fullFlow().receive(FULL.start).receive(FULL.notice, [{ 내용: '1차 결함리포트 발송', 기한: '2026-12-04' }, { 내용: '2차 결함리포트 발송', 기한: '2026-12-08' },
+    { 내용: '패치 진행', 기한: '2026-12-10' }, { 내용: '12/10(목) 패치 뒤 확인', 기한: '2026-12-10' }, { 내용: '회귀 시험 대응', 기한: '2026-12-16' }, { 내용: '보안 패치용 방화벽 개방', 기한: '2026-12-07' }, { 내용: '매뉴얼 제출', 기한: '2026-12-10' }]);
+  const done = o.ss.getSheetByName('할 일'); done.set(4 + 1, 7, '반영');
+  o.receive(FULL.first, [{ 내용: '2차 결함리포트 발송', 기한: '2026-12-09' }]);
+  assert.deepStrictEqual(o.todos(), ['1차 결함리포트 발송|2026-12-04|무시', '2차 결함리포트 발송|2026-12-08|무시', '패치 진행|2026-12-11|신규', '12/10(목) 패치 뒤 확인|2026-12-10|반영',
+    '회귀 시험 대응|2026-12-16|신규', '보안 패치용 방화벽 개방|2026-12-07|신규', '매뉴얼 제출|2026-12-10|신규', '2차 결함리포트 발송|2026-12-09|신규']);
+});
+
+test('[v2.2] 할 일 내용에 적힌 날짜도 함께 바뀜 / 날짜 확정 필요는 정해지면 무시', () => {
+  const flow = loadFlow(), j = x => JSON.parse(JSON.stringify(x));
+  assert.strictEqual(flow.replaceDateText('12/30(수) 패치, 12월 30일(수), 2026-12-30, 112/30', '2026-12-30', '2027-01-04'), '01/04(월) 패치, 1월 4일(월), 2027-01-04, 112/30');
+  const t = { row: 2, content: "패치 날짜 확정 필요: 2027-01-05 또는 2027-01-06 — 'x' 메일", due: '2027-01-05', status: '신규', createdAt: 1000 };
+  const h = at => ({ 패치: { value: '2027-01-06', at, kind: '예정', seen: ['2027-01-04', '2027-01-06'] } });
+  assert.deepStrictEqual(j(flow.planTodoUpdates([t], h(2000), { 패치: '2027-01-06' })), [{ row: 2, status: '무시' }]);
+  assert.deepStrictEqual(j(flow.planTodoUpdates([t], h(500), { 패치: '2027-01-04' })), []);
 });
 
 let pass = 0, fail = 0, todoFail = 0, fixed = 0;

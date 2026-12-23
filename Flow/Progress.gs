@@ -21,6 +21,12 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
 
   let newProcessedCount = 0; // 신규 처리 메일 카운터
   const todoKeys = readTodoKeys(todoSheet); // B1: 같은 할 일을 다시 넣지 않도록
+  // v2.3: 시험번호가 정해진 메일을 주고받은 업체 주소. 번호 없는 메일이 있을 때만 한 번 만듭니다
+  let book = null;
+  const addressBook = () => (book = book || buildAddressBook([].concat(...threads.map(t => t.getMessages())).map(m => {
+    const inSubject = extractTestNumbers([m.getSubject()]);
+    return { testNumber: inSubject.length === 1 ? inSubject[0] : (inSubject.length ? '' : history.testOfMail(m.getId())), from: m.getFrom(), to: [m.getTo(), m.getCc()].join(', ') };
+  })));
   const nowText = () => Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd HH:mm:ss');
 
   threadLoop:
@@ -31,9 +37,9 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
 
     for (const msg of messages) {
       const msgId = msg.getId();
-      // 1. 이미 처리된 메일이면 스킵 (재시도대기·행없음 은 다시 처리)
+      // 1. 이미 처리된 메일이면 스킵 (재시도대기·행없음·시험번호 없음 은 다시 처리)
       const prev = logState[msgId];
-      if (prev && !isRetryableStatus(prev.status)) continue;
+      if (prev && !isRetryableStatus(prev.status) && !prev.noNumber) continue;
       const prevAttempts = prev ? prev.attempts : 0;
       const logRow = prev ? prev.row : undefined;
 
@@ -58,10 +64,13 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
           writer.appendRow(queueSheet, row, { msgId: msgId, testNumber: testNumber, reason: `확인 큐: [${row[5]}] ${row[8]}` }));
       };
 
-      // 2. 시험번호 찾기 (A3): 제목 → 같은 스레드 제목 → 메일 도메인
+      // 2. 시험번호 찾기 (A3, v2.3): 제목 → 같은 스레드 → 본문 → 메일 주소 → 도메인 → 회사 이름
       const resolved = resolveTestNumber({
         subject: subject,
         threadSubjects: threadSubjects,
+        threadLinked: messages.map(m => history.testOfMail(m.getId())),
+        body: body,
+        addressBook: addressBook,
         from: sender,
         to: [msg.getTo ? msg.getTo() : '', msg.getCc ? msg.getCc() : ''].join(', '),
         isMyEmail: isInternal,
@@ -70,6 +79,7 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
       });
 
       if (!resolved.testNumber) {
+        if (prev && prev.noNumber) continue;   // 이미 할 일로 알림. 다음 실행에서 다시 찾습니다
         const candidates = (resolved.candidates || []).length ? ` (후보: ${resolved.candidates.join(', ')})` : '';
         const reason = `시험번호 없음: ${resolved.reason}${candidates}`;
         // 2026-11-09: 시험번호 행은 확인 큐에서 적용할 수 없어(마스터의 어느 칸을 바꾸는 결정이 아님) 할 일로 알립니다
@@ -102,11 +112,18 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
       if (!rowIndex && startCompany !== null) {
         const masterVals = writer.getAllValues(masterSheet, headers.length);
         startCandidates = findStartRowCandidates(masterVals, colMap, startCompany, CONFIG.DATA_START_ROW);
+        // v2.2: 착수 메일에 기업명이 없었으면 시험시작일·WD·시험원으로 착수 행을 찾음 (한 행일 때만)
+        if (!startCandidates.length) {
+          const startBody = cleanEmailBody(body), start = parseScheduleDates(startBody, date, subject).dates.find(d => d.colName === '시험시작일');
+          const bySchedule = findStartRowsBySchedule(masterVals, colMap, Object.assign(parseMasterFacts(startBody, date, subject), { 시험시작일: start && start.value }), CONFIG.DATA_START_ROW);
+          if (bySchedule.length === 1) startCandidates = bySchedule;
+        }
         const ctx = { msgId: msgId, testNumber: testNumber };
         if (startCandidates.length === 1) {
           rowIndex = startCandidates[0].row;
           writer.setCell(masterSheet, rowIndex, colMap['시험번호'], testNumber,
                          Object.assign({ colName: '시험번호', reason: '시험시작 안내: 착수 행에 시험번호 채움' }, ctx));
+          linkInitiationRows(masterSheet, headers, writer, history);
           Logger.log(`🔎 시험시작 안내: ${rowIndex}행(착수 행)에 ${testNumber} 를 채웠습니다. (메일 ID: ${msgId})`);
         } else if (startCandidates.length === 0 && startCompany && colMap['기업명'] && colMap['년도']) {
           // C1 규칙: 수식 열을 뺀 모든 열 기준으로 새 행 위치를 정하고, 쓰기 전에 비었는지 다시 확인
@@ -147,6 +164,7 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
       }
 
       newProcessedCount++; // 유효한 신규 메일 감지
+      if (prev && (prev.noNumber || prev.status === LOG_STATUS.NO_ROW)) closeLookupTodos(todoSheet, writer, msgId, testNumber);
 
       // C4: 이전 메일 인용문을 자른 본문만 씁니다 (인용된 남의 서명·날짜를 잘못 읽지 않게)
       const cleanBody = cleanEmailBody(body);
@@ -157,6 +175,13 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
       // ----------------------------------------------------
       if (isInternal) {
         writer.note({ msgId: msgId, testNumber: testNumber, reason: 'A4' }, CONFIG.MASTER_SHEET_NAME, '내부 메일(나·동료) — STEP A 건너뜀');
+        // v2.2: 담당자는 업체 메일에서만. 년도·기업명은 시험번호와 제목에서 나오므로 내부 메일로도 빈칸을 채움
+        const fromSubject = { 년도: yearFromTestNumber(testNumber),
+                              기업명: /^(re|fwd?|전달)\s*:/i.test(subject.trim()) ? '' : parseCompanyFromStartSubject(subject, testNumber) };
+        ['년도', '기업명'].forEach(c => {
+          if (!colMap[c] || !fromSubject[c] || String(writer.getCellValue(masterSheet, rowIndex, colMap[c])).trim() !== '') return;
+          writer.setCell(masterSheet, rowIndex, colMap[c], fromSubject[c], { msgId: msgId, testNumber: testNumber, colName: c, reason: '내부 메일 제목: 빈칸 채움' });
+        });
       } else {
         const parsedInfo = parseBasicInfo(subject, sender, cleanBody, testNumber);
         ['년도', '기업명', '담당자'].forEach(headerName => {
@@ -194,6 +219,24 @@ function processGSLabelEmails(masterSheet, logSheet, queueSheet, todoSheet, colM
       const checkOpts = { history: history.of(testNumber), mailAt: Math.floor(date.getTime() / 1000) * 1000 };
       const remember = (colName, value, kind) => history.record({ testNumber, colName, before: currentRowData[colName], value, kind,
                                                                   mailDate: date, msgId, subject });
+      // v2.2: TTA 메일에 적힌 시험안내일·WD·시험원·제품명. Gemini 를 부르기 전에 넣습니다
+      const facts = trusted ? parseMasterFacts(cleanBody, date, subject) : {};
+      const factTodos = [];
+      FACT_COLUMNS.filter(c => facts[c] !== undefined && colMap[c]).forEach(c => {
+        const now = factText(c, currentRowData[c]), next = factText(c, facts[c]), known = checkOpts.history[c];
+        if (known && known.at > checkOpts.mailAt) return;                    // 더 나중 메일의 값이 있음
+        if (now !== next) {
+          if (now && c === '시험안내일') return;                              // 처음 안내한 날을 유지
+          if (now && !(known && known.value === now)) {                      // 사람이 넣은 값은 덮어쓰지 않음
+            factTodos.push({ 내용: `${c} 확인: 시트 ${now} / 메일 ${next} — '${subject}' 메일`, 기한: null });
+            return;
+          }
+          writer.setCell(masterSheet, rowIndex, colMap[c], facts[c], { msgId: msgId, testNumber: testNumber, colName: c, reason: '규칙: TTA 메일에 적힌 값' });
+        }
+        remember(c, next, '메일');
+      });
+      buildTodoRows(factTodos, testNumber, msgId, nowText(), todoKeys)
+        .forEach(row => writer.appendRow(todoSheet, row, { msgId: msgId, testNumber: testNumber, reason: '할 일 추가: 사람이 넣은 값과 다름' }));
       const applyUpdates = updates => updates.forEach(u => {
         writer.setCell(masterSheet, rowIndex, colMap[u.colName], u.value,
                        { msgId: msgId, testNumber: testNumber, colName: u.colName, reason: u.reason });

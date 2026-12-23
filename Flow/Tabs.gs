@@ -75,33 +75,67 @@ function ensureTodoSheet(ss, dryRun) {
 // 일정이력 (v2.1): 마스터의 일정 열이 마지막으로 어느 메일에서 정해졌는지 남깁니다. 아래에 덧붙이기만 합니다.
 //   이 기록과 마스터 값이 같으면 "메일에서 온 값" → 새 메일이 바꿀 수 있음. 다르면 사람이 고친 값 → 확인 큐
 //   구분: 예정 / 발송(결함리포트를 실제로 보낸 날) / Gemini
-// 반환: { of(시험번호) → { 열: { value, at, kind } }, record(...) }, 머리글이 다르면 null
+//         메일(v2.2: 시험안내일·WD·시험원·제품명)
+// 반환: { of(시험번호) → { 열: { value, at, kind, seen: [그 열에 있었던 값] } }, record(...) }, 머리글이 다르면 null
 // ---------------------------------------------------------------------------
 function openScheduleHistory(ss, writer) {
   const sheet = ensureTabWithHeaders(ss, CONFIG.HISTORY_SHEET_NAME, HISTORY_HEADERS, null, writer.dryRun, false);
   if (!sheet) return null;
-  const byTest = {};
+  const byTest = {}, testOfMail = {};   // testOfMail: 메시지ID → 시험번호
+  const linkMail = (msgId, testNumber) => { if (msgId && !String(testNumber).startsWith('착수:')) testOfMail[msgId] = String(testNumber).trim().toUpperCase(); };
   const slot = t => (byTest[String(t).trim().toUpperCase()] = byTest[String(t).trim().toUpperCase()] || {});
   if (!sheet.isVirtual && sheet.getLastRow() > 1) {
     sheet.getRange(2, 1, sheet.getLastRow() - 1, HISTORY_HEADERS.length).getValues().forEach(r => {
-      const at = kstTimeMs(r[6]), value = normalizeYmd(r[4]);
+      const at = kstTimeMs(r[6]), value = historyValue(r[4]);
       if (!r[1] || !value || !at) return;
       const cols = slot(r[1]);
-      if (!cols[r[2]] || at >= cols[r[2]].at) cols[r[2]] = { value, at, kind: String(r[5]) };
+      linkMail(String(r[7]), r[1]);
+      const seen = (cols[r[2]] ? cols[r[2]].seen : []).concat(historyValue(r[3]), value).filter(Boolean);
+      if (!cols[r[2]] || at >= cols[r[2]].at) cols[r[2]] = { value, at, kind: String(r[5]), seen, msgId: String(r[7]) };
+      else cols[r[2]].seen = seen;
     });
   }
   const text = d => Utilities.formatDate(d, 'Asia/Seoul', 'yyyy-MM-dd HH:mm:ss');
-  return {
+  const api = {
     of: testNumber => slot(testNumber),
+    testOfMail: msgId => testOfMail[msgId] || '',
+    // 착수 행에 시험번호가 붙으면(시작 안내 메일 또는 사람이 직접 입력, v2.3) 착수 기록을 그 시험번호로 옮김.
+    // 착수 메일에서 온 그대로인 값만 옮기고, 사람이 고친 값은 옮기지 않음. 어느 행의 착수 메일인지 하나로 정해질 때만.
+    // rows: 마스터의 행 [{ 시험번호, 시험시작일, … }] (시험번호가 빈 행도 포함)
+    adoptAll: rows => {
+      let linked = 0;
+      Object.keys(byTest).filter(k => k.startsWith('착수:') && !Object.values(byTest[k]).some(h => testOfMail[h.msgId])).forEach(k => {
+        const from = byTest[k], same = (row, c) => !from[c] || from[c].value === factText(c, row[c]);
+        if (!from['시험시작일']) return;
+        let hits = rows.filter(row => same(row, '시험시작일') && same(row, 'WD') && !isClosedStatus(row['상태']));
+        if (hits.length > 1) hits = hits.filter(row => same(row, '시험원') && same(row, '제품명'));
+        const testNumber = hits.length === 1 ? String(hits[0]['시험번호'] || '').trim().toUpperCase() : '';
+        if (!testNumber) return;
+        const have = slot(testNumber);
+        Object.keys(from).filter(c => same(hits[0], c) && !have[c]).forEach(c => {
+          const h = from[c];
+          api.record({ testNumber, colName: c, before: '', value: h.value, kind: h.kind, mailDate: new Date(h.at), msgId: h.msgId, subject: '착수 메일' });
+        });
+        linked++;
+      });
+      if (linked) Logger.log(`착수 메일 ${linked}건의 기록을 시험번호에 연결했습니다.`);
+      return linked;
+    },
     // e: { testNumber, colName, before, value, kind, mailDate, msgId, subject }
     record: e => {
       const cols = slot(e.testNumber), at = Math.floor(e.mailDate.getTime() / 1000) * 1000, last = cols[e.colName];
       if (last && last.value === e.value && last.kind === e.kind && last.at >= at) return;   // 재시도로 같은 기록이 쌓이지 않게
-      cols[e.colName] = { value: e.value, at, kind: e.kind };
+      linkMail(e.msgId, e.testNumber);
+      cols[e.colName] = { value: e.value, at, kind: e.kind, msgId: e.msgId, seen: (last ? last.seen : []).concat(historyValue(e.before), e.value).filter(Boolean) };
       writer.appendRow(sheet, [text(new Date()), e.testNumber, e.colName, toQueueCell(e.before), e.value, e.kind, text(e.mailDate), e.msgId, e.subject || ''],
                        { msgId: e.msgId, testNumber: e.testNumber, reason: `일정이력: [${e.colName}] ${e.kind}` });
     },
   };
+  return api;
+}
+
+function historyValue(v) {
+  return normalizeYmd(v) || String(v === null || v === undefined ? '' : v).trim();
 }
 
 // 시트의 시각(Date 또는 'yyyy-MM-dd HH:mm:ss', 서울 시각) → ms. 읽을 수 없으면 0
@@ -162,7 +196,7 @@ function toQueueCell(v) {
 
 // ---------------------------------------------------------------------------
 // 할 일 (B1): LLM 의 `할일` → `할 일` 탭. 같은 시험번호·내용·기한이면 넣지 않습니다. 순수 함수.
-// existingKeys: Set('시험번호|내용|기한')
+// existingKeys: Set('시험번호|내용|기한' 과 이미 쓴 ID). 한 메일에서 여러 번 불러도 ID 가 겹치지 않습니다
 // ---------------------------------------------------------------------------
 function buildTodoRows(todos, testNumber, msgId, now, existingKeys) {
   const rows = [];
@@ -173,9 +207,98 @@ function buildTodoRows(todos, testNumber, msgId, now, existingKeys) {
     const key = todoKey(testNumber, content, due);
     if (existingKeys.has(key)) return;
     existingKeys.add(key);
-    rows.push([`T-${msgId}-${rows.length + 1}`, testNumber, content, due, msgId, now, '신규']);
+    let n = 1;
+    while (existingKeys.has(`T-${msgId}-${n}`)) n++;
+    existingKeys.add(`T-${msgId}-${n}`);
+    rows.push([`T-${msgId}-${n}`, testNumber, content, due, msgId, now, '신규']);
   });
   return rows;
+}
+
+// ---------------------------------------------------------------------------
+// 일정이 바뀌면 할 일의 기한도 맞춥니다 (v2.2). `신규` 인 행만 봅니다.
+//   기한이 그 일정 열의 예전 값이고 마스터 값이 지금은 다르면 → 기한(과 내용에 적힌 그 날짜)을 마스터 값으로
+//   옮긴 뒤 같은 할 일이 이미 있거나, 결함리포트를 이미 보냈거나, 날짜가 정해진 "날짜 확정 필요" 면 → 상태 `무시`
+// ---------------------------------------------------------------------------
+// 순수 함수. rows: [{ row, content, due, status, createdAt }] (시험 1건), hist: history.of(시험번호), master: { 열: 'yyyy-MM-dd' }
+// 반환: [{ row, due, content } 또는 { row, status: '무시' }]
+function planTodoUpdates(rows, hist, master) {
+  const open = rows.filter(t => t.status === '신규');
+  const plan = [];
+  const taken = open.slice();
+  open.forEach(t => {
+    const close = () => { plan.push({ row: t.row, status: '무시' }); taken.splice(taken.indexOf(t), 1); };
+    const s = compactLine(t.content);
+    const undecided = s.match(/^([123]차결함|패치|시험시작일|시험종료일)날짜확정필요/);
+    if (undecided) {
+      const h = hist[undecided[1]];
+      if (h && t.createdAt && h.at > t.createdAt) close();
+      return;
+    }
+    const sent = s.match(/^([123])차결[함합]리포트(?:발송|송부)(?:예정|준비|진행)?$/);
+    if (sent && hist[`${sent[1]}차결함`] && hist[`${sent[1]}차결함`].kind === '발송') { close(); return; }
+
+    const cols = scheduleColumnsIn(s).concat(/회귀시험/.test(s) ? ['시험종료일'] : []);
+    const col = t.due ? cols.find(c => hist[c] && hist[c].seen.includes(t.due)) : null;
+    if (!col || !master[col] || master[col] === t.due) return;
+    const content = replaceDateText(t.content, t.due, master[col]);
+    const same = taken.some(o => o !== t && o.due === master[col] && compactLine(o.content) === compactLine(content));
+    if (same) { close(); return; }
+    plan.push({ row: t.row, due: master[col], content });
+    t.due = master[col]; t.content = content;
+  });
+  return plan;
+}
+
+// 내용에 적힌 날짜 바꾸기: 2026-12-30 · 12/30(수) · 12월 30일(수)
+function replaceDateText(text, from, to) {
+  const [, fm, fd] = from.split('-').map(Number), [, tm, td] = to.split('-').map(Number);
+  const day = '일월화수목금토'[new Date(`${to}T00:00:00Z`).getUTCDay()];
+  const pad = n => String(n).padStart(2, '0');
+  return String(text).split(from).join(to)
+    .replace(new RegExp(`(^|\\D)0?${fm}/0?${fd}(?!\\d)(\\s*\\([월화수목금토일]\\))?`, 'g'), (m, a, w) => `${a}${pad(tm)}/${pad(td)}${w ? `(${day})` : ''}`)
+    .replace(new RegExp(`(^|\\D)0?${fm}월\\s*0?${fd}일(\\s*\\([월화수목금토일]\\))?`, 'g'), (m, a, w) => `${a}${tm}월 ${td}일${w ? `(${day})` : ''}`);
+}
+
+function syncTodoDates(todoSheet, masterSheet, headers, colMap, writer, history) {
+  if (todoSheet.isVirtual || todoSheet.getLastRow() < 2) return 0;
+  const T = {}; TODO_HEADERS.forEach((h, i) => { T[h] = i; });
+  const byTest = {};
+  writer.getAllValues(todoSheet, TODO_HEADERS.length).slice(1).forEach((r, i) => {
+    const testNumber = String(r[T['시험번호']]).trim().toUpperCase();
+    if (!testNumber || r[T['상태']] !== '신규') return;
+    (byTest[testNumber] = byTest[testNumber] || []).push({ row: i + 2, content: String(r[T['내용']]), due: normalizeYmd(r[T['기한']]) || '',
+                                                           status: '신규', createdAt: kstTimeMs(r[T['생성시각']]) });
+  });
+  let changed = 0;
+  Object.keys(byTest).forEach(testNumber => {
+    const hist = history.of(testNumber);
+    const row = findRowByTestNumber(masterSheet, colMap['시험번호'], testNumber, CONFIG.DATA_START_ROW);
+    if (!row) return;
+    const now = getRowDataAsObject(masterSheet, row, headers, writer), master = {};
+    LLM_DATE_COLUMNS.forEach(c => { master[c] = normalizeYmd(now[c]); });
+    // v2.3: "WD 확인: 시트 … / 메일 …" 은 시트 값이 메일 값과 같아지면 닫음
+    const settled = t => { const m = t.content.match(/^(\S+) 확인: 시트 [\s\S]* \/ 메일 ([\s\S]*?) — '/); return m && FACT_COLUMNS.includes(m[1]) && factText(m[1], now[m[1]]) === m[2]; };
+    const done = byTest[testNumber].filter(settled);
+    done.map(t => ({ row: t.row, status: '무시' })).concat(planTodoUpdates(byTest[testNumber].filter(t => !done.includes(t)), hist, master)).forEach(p => {
+      const put = (h, v) => writer.setCell(todoSheet, p.row, T[h] + 1, v, { msgId: '', testNumber, colName: h, reason: '할 일: 바뀐 일정에 맞춤' });
+      if (p.status) put('상태', p.status);
+      else { put('기한', p.due); put('내용', p.content); }
+      changed++;
+    });
+  });
+  if (changed) Logger.log(`할 일 ${changed}건을 바뀐 일정에 맞췄습니다.`);
+  return changed;
+}
+
+// v2.3: 시험을 못 찾았던 메일(시험번호 확인·마스터에 행 추가)이 처리되면 그 할 일을 닫음. `신규` 인 행만
+function closeLookupTodos(todoSheet, writer, msgId, testNumber) {
+  if (todoSheet.isVirtual || todoSheet.getLastRow() < 2) return;
+  const T = {}; TODO_HEADERS.forEach((h, i) => { T[h] = i; });
+  writer.getAllValues(todoSheet, TODO_HEADERS.length).forEach((r, i) => {
+    if (i === 0 || String(r[T['출처 메시지ID']]) !== msgId || r[T['상태']] !== '신규' || !/^(시험번호 확인|마스터에 행 추가):/.test(String(r[T['내용']]))) return;
+    writer.setCell(todoSheet, i + 1, T['상태'] + 1, '무시', { msgId, testNumber, colName: '상태', reason: '할 일: 시험을 찾아 메일을 처리함' });
+  });
 }
 
 function todoKey(testNumber, content, due) {
@@ -185,8 +308,8 @@ function todoKey(testNumber, content, due) {
 function readTodoKeys(todoSheet) {
   const keys = new Set();
   if (todoSheet.isVirtual || todoSheet.getLastRow() < 2) return keys;
-  todoSheet.getRange(2, 2, todoSheet.getLastRow() - 1, 3).getValues()
-    .forEach(r => { if (r[1]) keys.add(todoKey(r[0], r[1], r[2])); });
+  todoSheet.getRange(2, 1, todoSheet.getLastRow() - 1, 4).getValues()
+    .forEach(r => { if (r[0]) keys.add(String(r[0])); if (r[2]) keys.add(todoKey(r[1], r[2], r[3])); });
   return keys;
 }
 
